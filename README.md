@@ -1,10 +1,10 @@
 # vphone-mcp
 
-An MCP server that lets Cursor look at a virtual iPhone and, if you allow it, use it: its screen, apps, files, logs and crash reports. It can check an app for known weaknesses and write a report. It can also start, stop and make phones, and on a Mac take and restore snapshots. The phone can run in [vphone](https://github.com/Lakr233/vphone-cli) on a Mac or in [vphone-windows](https://github.com/atomsprout/vphone-windows) on this PC.
+An MCP server that lets Cursor look at a virtual iPhone and, if you allow it, use it: its screen, apps, files, logs and crash reports. It can check an app for known weaknesses, on a Mac also record its web traffic, and write a report. It can also start, stop and make phones, and on a Mac take and restore snapshots. The phone can run in [vphone](https://github.com/Lakr233/vphone-cli) on a Mac or in [vphone-windows](https://github.com/atomsprout/vphone-windows) on this PC.
 
-- **Read-only until you change its settings.** Tools that start, stop, make, tap, install, change, delete or read secrets are off. Each kind is turned on by itself, and no tool or prompt can turn one on. It cannot run commands on a phone.
+- **Read-only until you change its settings.** Tools that start, stop, make, tap, install, change, record traffic, delete or read secrets are off. Each kind is turned on by itself, and no tool or prompt can turn one on. It cannot run commands on a phone.
 - **Pinned** to vphone 3.4.6 (commit `97ab315`) on a Mac, and to vphone-windows 0.6.0 with its vphoned 2.20.0 (commit `a7a0bf3`). Each phone's own method list decides what works on it.
-- **Local.** It runs over stdio, opens no network port and needs no account.
+- **Local.** It runs over stdio and needs no account. It opens no network port, except on 127.0.0.1 while it records traffic.
 - **Not yet proven on a real phone.** So far it has only run against the fake phones and fake programs in this repository.
 
 ## Try it on this Windows PC with fake phones
@@ -35,6 +35,8 @@ To try the tools that change things, turn on `vphone-demo-control` instead. It a
 - "Uninstall com.example.hello from demo-phone." The agent should show you a preview and ask first.
 - "Make demo-new-windows-phone, start it and take a screenshot."
 - "Make demo-new-phone with iOS 26.1, take a snapshot called clean, then revert to it."
+- "Record the traffic of demo-phone, stop, then audit com.example.demonotes with the hosts *.example.com."
+- "Import traffic.har for demo-windows-phone and audit com.example.demonotes with the hosts *.example.com."
 
 Nothing is downloaded: small stand-ins take the place of vphone's programs, and a fake phone does not really go back to a snapshot. The fake phones forget everything when the server restarts. Files the server saves go to `demo-data/`, which git ignores. Delete that folder at any time.
 
@@ -77,15 +79,65 @@ These tools are always on too. They work the same way for both kinds of phone. O
 | `vphone_coverage_set` | Notes how far one control was tested by hand |
 | `vphone_report_write` | Writes the report as Markdown, HTML and SARIF, if you want compared with an earlier session |
 
-The last three write notes and reports to the session folder, so they are not marked read-only, and Cursor may ask before it runs them.
+The last three write notes and reports to the session folder, so they are not marked read-only, and Cursor may ask before it runs them. To check an app's traffic too, see [Record and audit traffic](#record-and-audit-traffic).
 
 **The checks cover** App Transport Security, URL schemes, file sharing, the minimum iOS version, entitlements, privacy manifests, secrets and tokens in the app and its data, cloud services it names, weak ciphers in scripts, secrets in databases and logs, and the libraries it contains.
 
-**They do not cover** the app's program code, its network traffic, the keychain, folders shared between apps, or known weaknesses in its libraries. The report says so.
+**They do not cover** the app's program code, the keychain, folders shared between apps, or known weaknesses in its libraries. The report says so.
 
 **A lead is not a finding.** Someone has to check it. A finding starts as a hypothesis, and can only be confirmed with a lead or a saved file as evidence. An audit without leads never marks a control as passed, and a finding that is missing in a later audit is called *not seen again*, not *fixed*.
 
 After a restart the server starts a new session. To go on with an older audit, name its session from `vphone_audits_list`.
+
+## Record and audit traffic
+
+`vphone_capture_start` records the web traffic of a phone with [mitmproxy](https://mitmproxy.org) on the Mac. The other tools look at saved traffic, on every computer, and send nothing.
+
+| Tool | What it does | Mac | Windows |
+| --- | --- | --- | --- |
+| `vphone_capture_start`, `vphone_capture_stop` | Record the traffic of all apps on the phone. Off until you allow changes | Yes | *Not supported* |
+| `vphone_capture_status` | Whether a capture runs, and whether the last one put the phone back | Yes | Says that it is not supported |
+| `vphone_traffic_import` | Copies a HAR file, or a recording from another session, from the inbox folder into this session | Yes | Yes |
+| `vphone_traffic_list` | The recorded hosts, requests or endpoints | Yes | Yes |
+| `vphone_traffic_read` | One request and its answer, with secrets hidden | Yes | Yes |
+| `vphone_traffic_audit` | Checks the traffic of the hosts you name. Its leads go into the app's audit, findings and report | Yes | Yes |
+
+**It only records.** No tool changes, repeats or invents a request.
+
+**The checks cover** missing encryption, passwords and tokens in addresses, sign-in without PKCE and other weak sign-in settings, the contents and lifetime of web tokens, cookie settings, security headers, cross-site access, error details and personal data in answers, and GraphQL. For each host the audit also writes an OpenAPI file with the shape of the requests, without their values.
+
+**A blocked host was not checked.** If an app refuses the capture's certificate, most likely because it pins the server's own, the host is shown as *blocked*, and the report says so. This server does not try to get around it.
+
+### Set it up on the Mac
+
+mitmproxy 12 needs Python 3.12 or newer. It gets its own folder:
+
+```bash
+python3 -m venv ~/mitmproxy
+~/mitmproxy/bin/pip install mitmproxy==12.3.2
+```
+
+Add `VPHONE_MCP_MITMDUMP=/Users/MAC_USER/mitmproxy/bin/mitmdump` to the server's settings. Capturing also needs `VPHONE_MCP_VPHONE_CLI` and `VPHONE_MCP_ALLOW_CHANGES=on`.
+
+### What a capture changes, and how it is undone
+
+1. mitmproxy starts on a free port of 127.0.0.1, with a new certificate made for this capture only.
+2. The phone is told to trust that certificate.
+3. vphone's network for this phone is switched to its tunnel mode, through mitmproxy. The phone's connections break off for a moment.
+
+Stopping undoes all of it: the network setting is what it was before, the certificate is removed, and its private key is deleted. A capture also ends by itself after the time you gave (10 minutes, at most 120), when mitmproxy or the phone stops, or when starting it fails half-way.
+
+A separate program does this work, so it goes on when Cursor or the SSH connection ends. Each change is noted on disk before it is made. If that program is killed or the Mac crashes, the server cleans up at its next start, if changes are still allowed. `vphone_capture_stop` does the same. The certificate can only be removed while the phone runs. Until then `vphone_capture_status` says `cleanup_needed`.
+
+Good to know:
+
+- It does not start if the phone already uses a proxy, because that setting could not be put back.
+- While a capture is open, this server does not take a snapshot of the machine, and does not stop it while it records.
+- QUIC is blocked during a capture, so that apps use HTTPS over TCP. Other UDP traffic does not go through mitmproxy and is not recorded.
+- At most 256 KB of each body are kept, no images, audio or video, and 300 MB for each capture.
+- On Windows, vphone-windows has no way to send a phone's traffic through a proxy.
+
+**Not included, on purpose:** sending anything to a server, such as repeating a request, trying another user's account or testing its TLS versions; guesses about rate limits; a list of tracking companies; and decoding protobuf.
 
 ## Tools that are off until you allow them
 
@@ -112,6 +164,7 @@ A tool that is off answers `disabled`, contacts no phone and starts no program. 
 | `vphone_app_launch`, `vphone_app_terminate`, `vphone_url_open` | Open or close an app; open a URL |
 | `vphone_file_upload` | Copies a file from the inbox folder to the phone |
 | `vphone_folder_create`, `vphone_file_move`, `vphone_file_copy` | Work with files on the phone |
+| `vphone_capture_start`, `vphone_capture_stop` | Mac only. See [Record and audit traffic](#record-and-audit-traffic) |
 
 **Deleting**, with `VPHONE_MCP_ALLOW_DESTRUCTIVE=on`. Each also needs a preview and a confirmation:
 
@@ -170,7 +223,7 @@ A program that needs longer than 45 seconds, such as a slow start, is left to wo
 
 ### Inbox folder
 
-Uploads and installs can use only files in `~/.vphone-mcp/inbox` on the computer where this server runs. Create the folder and put files there yourself. An agent that can write files on that computer can put files there too.
+Uploads, installs and traffic imports can use only files in `~/.vphone-mcp/inbox` on the computer where this server runs. Create the folder and put files there yourself. An agent that can write files on that computer can put files there too.
 
 ### Where files on the phone can be changed
 
@@ -178,7 +231,7 @@ Only below `/var/mobile`, `/var/tmp` and `/tmp`, never keychain or keybag files,
 
 ### Audit log
 
-Every action, and every use of a secret, is written to `audit.jsonl` in the sessions folder: one line before it is sent and one with the outcome. For a creation the outcome is `started`; how it ended is in its folder below `jobs`. If the first line cannot be written, nothing is sent. Refused confirmations are logged too. The log keeps app IDs and file paths. It leaves out typed text and its length, element names, positions, single-letter keys, account names, secret values and everything in a URL after the site. The file grows without limit and is an ordinary file, so any program of yours can change it.
+Every action, and every use of a secret, is written to `audit.jsonl` in the sessions folder: one line before it is sent and one with the outcome. For a creation the outcome is `started`; how it ended is in its folder below `jobs`. The end of a capture has its own line, also when it ended by itself. If the first line cannot be written, nothing is sent. Refused confirmations are logged too. The log keeps app IDs and file paths. It leaves out typed text and its length, element names, positions, single-letter keys, account names, secret values and everything in a URL after the site. The file grows without limit and is an ordinary file, so any program of yours can change it.
 
 ### When an answer is `outcome_unknown`
 
@@ -306,10 +359,11 @@ Add this to `%USERPROFILE%\.cursor\mcp.json`. Replace `MAC_USER` and `MACHINE_NA
 | `VPHONE_MCP_ALLOWED_MACHINES` | vphone machine names on a Mac, separated by commas. Exact names only, no wildcards. | Empty: no machine is allowed |
 | `VPHONE_MCP_LIBRARY` | vphone's machine folder. Set it if you chose another folder in Launchpad. | `VPHONE_LIBRARY_ROOT`, then `~/.vphone/machines` |
 | `VPHONE_MCP_ARTIFACTS` | Where sessions and the audit log are saved | `~/.vphone-mcp/sessions` |
-| `VPHONE_MCP_INBOX` | The only folder that uploads and installs can use | `~/.vphone-mcp/inbox` |
+| `VPHONE_MCP_INBOX` | The only folder that uploads, installs and traffic imports can use | `~/.vphone-mcp/inbox` |
 | `VPHONE_MCP_VPHONE_CLI` | Full path of `vphone-cli` on a Mac, to start, stop, make and snapshot phones | Empty: those tools are not available |
+| `VPHONE_MCP_MITMDUMP` | Full path of mitmproxy's `mitmdump` on a Mac, to record traffic | Empty: traffic cannot be recorded |
 | `VPHONE_MCP_WINDOWS_APP` | Folder of vphone-windows, if it is not in the usual place | `%LOCALAPPDATA%\Programs\vphone-windows` |
-| `VPHONE_MCP_ALLOW_CHANGES` | `on` turns on the tools that change a phone, and those that start, stop and make one | `off` |
+| `VPHONE_MCP_ALLOW_CHANGES` | `on` turns on the tools that change a phone or record its traffic, and those that start, stop and make one | `off` |
 | `VPHONE_MCP_ALLOW_DESTRUCTIVE` | `on` turns on deleting files, apps, snapshots and machines, and reverting | `off` |
 | `VPHONE_MCP_ALLOW_SECRETS` | Any of `clipboard`, `keychain-list`, `keychain-value`, separated by commas | Empty: none |
 
@@ -318,13 +372,16 @@ A value the server does not understand stops it at the start.
 ## Safety
 
 - The model can use only machines in the settings above. No tool changes any setting. An agent that may edit files on your computer could still edit `mcp.json`, so do not approve that.
-- With the default settings, tools can call only 15 vphone methods, all of them reads, plus the screenshot and file download. 22 more belong to the tools that are off. No other method can be called. A test checks each against the lists vphone publishes for both versions.
+- With the default settings, tools can call only 16 vphone methods, all of them reads, plus the screenshot, the file download and a look at the network mode. 24 more belong to the tools that are off. No other method can be called. A test checks each against the lists vphone publishes for both versions.
 - On vphone-windows, only four kinds of request exist in the code: health, method call, file download and file upload.
 - vphone's programs are started from a fixed list of arguments, never through a shell and never with administrator rights. Machine names, versions and devices are checked first. On Windows, PowerShell gets `-ExecutionPolicy Bypass` for that one call, as vphone-windows' own `vphone.cmd` does; no setting of Windows is changed.
 - `vphone-cli` and the vphone-windows scripts are used from the folder in the settings as they are. The server does not check their contents.
 - **A tap can do anything the app allows**: buy, send or delete. The preview and confirmation cover only this server's own five deleting tools.
 - **Secret values are kept from the model by this server only.** They are saved in the session folder as plain text. An agent that may read files on your computer can open them.
 - Likely secrets in text are replaced with `[REDACTED]`. This is best effort: it knows common formats and telling names, not every secret.
+- **Recorded traffic holds real passwords and tokens.** The tools hide them, but the file in the session folder is raw. Anyone with that file can use them until they expire. Delete it when you are done.
+- **A capture records every app on the phone**, not only the one you test. Use a phone without your own accounts.
+- While a capture runs, any program on the Mac can use mitmproxy's port on 127.0.0.1, as mitmproxy asks for no password there.
 - **Screenshots are not filtered.** Anything visible on the phone's screen reaches the model.
 - Files in the session folder are raw and can hold secrets. On the Mac only your user can read them. On Windows that depends on the Python version, so do not rely on it.
 - Keychain and keybag paths are refused by name. For reading, a symbolic link on the phone could still lead there.
@@ -341,14 +398,24 @@ A value the server does not understand stops it at the start.
 <sessions>/<time>-<id>/
     session.json                       format, server version, pinned vphone versions
     artifacts.jsonl                    time, source, size and SHA-256 of every saved file; no size or hash for secrets
-    <machine>/screenshots|files|logs|secrets/
+    <machine>/screenshots|files|logs|secrets|traffic/
     <machine>/audits/app-<bundle ID>.jsonl     audits, findings and coverage; the last line about a thing counts
+    <machine>/audits/openapi-<host>.json       shape of the recorded requests, without values
     <machine>/reports/                 finished reports
 <sessions>/audit.jsonl                 every action, over all sessions
 <sessions>/jobs/<time>-<id>/           one folder for each program started: job.json and its output
+<sessions>/captures/<machine>.json     the open capture of a machine and what it changed. Do not delete it
+<sessions>/captures/<time>-<id>/       one folder for each capture: how it ended and its output
 ```
 
 ## Not proven yet
+
+For recording traffic:
+
+- Anything on a real Mac or phone. The recorder has worked with the real mitmproxy and test connections on this computer, but the phone and vphone were always fake.
+- Whether vphone's tunnel mode and mitmproxy work together, and how a phone behaves when its network is switched.
+- Whether apps accept the added certificate as they accept an ordinary one.
+- How well the checks fit the traffic of real apps.
 
 For audits:
 
@@ -401,6 +468,10 @@ Whole machines are handled apart from that: `lifecycle.py` holds the tools, `bac
 
 Audits are in `appaudit/`: `collect.py` chooses the files, `checks.py` checks them with the fixed wording in `rules.py`, `database.py` reads SQLite, `ledger.py` keeps findings, and `report.py` writes the reports.
 
+Traffic is in `traffic/`: `capture.py` holds the tools and the cleanup, `keeper.py` is the separate program that keeps one capture, and `recorder.py` runs inside mitmdump. `service.py` holds the tools that look at saved traffic, with `store.py` for the files, `clean.py` for hiding secrets, and `checks.py`, `schema.py` and `graphql.py` for the audit.
+
+Some tests need the real mitmproxy, in a virtual environment of its own. They connect only to 127.0.0.1 and are skipped unless `VPHONE_MCP_TEST_MITMDUMP` names its `mitmdump`.
+
 Another way to reach a phone is another class like these.
 
 To move to a newer vphone, replace `src/vphone_mcp/data/methods-<version>.tsv` with `VPhoneDaemon/Tests/methods-catalog.tsv` from that version's source, change the version and commit in `__init__.py`, and run the tests. For vphone-windows, take the file from the vphoned version that release ships.
@@ -409,6 +480,8 @@ To move to a newer vphone, replace `src/vphone_mcp/data/methods-<version>.tsv` w
 
 MIT, see `LICENSE`. The method lists in `src/vphone_mcp/data` come from vphone, MIT, Copyright (c) 2026 @Lakr233; see `LICENSE.vphone` there.
 
-The audit checks, the database reader, findings, coverage, comparison and reports in `src/vphone_mcp/appaudit` were adapted once from [corellium-addons-mcp](https://github.com/Bandiwidth/corellium-addons-mcp), commit `b002cd34a1427d506e3e459f9b3687104258187e`, MIT, Copyright (c) 2026 Nexus; see `LICENSE.addons` there. vphone-mcp does not need or use that project. The titles of the controls come from [OWASP MASVS](https://mas.owasp.org/MASVS/) 2.1.0, licensed CC BY-SA 4.0.
+The audit checks, the database reader, findings, coverage, comparison and reports in `src/vphone_mcp/appaudit`, and parts of the checks in `src/vphone_mcp/traffic`, were adapted once from [corellium-addons-mcp](https://github.com/Bandiwidth/corellium-addons-mcp), commit `b002cd34a1427d506e3e459f9b3687104258187e`, MIT, Copyright (c) 2026 Nexus; see `LICENSE.addons` in `appaudit`. vphone-mcp does not need or use that project. The titles of the controls come from [OWASP MASVS](https://mas.owasp.org/MASVS/) 2.1.0, licensed CC BY-SA 4.0.
 
-This project is not affiliated with vphone or vphone-windows.
+mitmproxy is a separate program that you install yourself. It is MIT too, and no part of it is included here.
+
+This project is not affiliated with vphone, vphone-windows or mitmproxy.

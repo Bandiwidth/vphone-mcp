@@ -96,6 +96,7 @@ class VphonedHttpDriver:
             )
         }
     }
+    lacks = ("capture_start", "capture_stop")
 
     def __init__(
         self,
@@ -139,9 +140,7 @@ class VphonedHttpDriver:
         with _saving():
             destination.write_bytes(image)
         details = {k: result[k] for k in ("coordinate_scale", "point_width", "point_height") if k in result}
-        return Capture(
-            destination, result.get("width"), result.get("height"), details=details | {"lossless": False}
-        )
+        return Capture(destination, result.get("width"), result.get("height"), details=details | {"lossless": False})
 
     def pull(self, guest_path: str, destination: Path) -> int:
         target = f"/v1/files/content?path={quote(guest_path, safe='')}"
@@ -182,6 +181,11 @@ class VphonedHttpDriver:
         if type(copied) is not int:
             raise PhoneError("bad_reply", "The phone did not report how much it received.")
         return copied
+
+    def network(self, mode: str | None) -> dict[str, Any]:
+        raise PhoneError(
+            "not_supported", "vphone-windows has no command for the phone's network, so it is left as it is."
+        )
 
     # MARK: Checked connections
 

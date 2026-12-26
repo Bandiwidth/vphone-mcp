@@ -1,4 +1,4 @@
-"""Stand-ins for `vphone-cli` and the vphone-windows scripts. They change only files in the fake phones' folders.
+"""Stand-ins for `vphone-cli`, mitmdump and the vphone-windows scripts. They change only files of fake phones.
 
 `FakeSystem` starts this file as a real program in place of the real ones, with the same arguments. It refuses any
 argument the real program does not have, or that this server must never use.
@@ -6,11 +6,13 @@ argument the real program does not have, or that this server must never use.
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -19,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from ..system import GIB, System
+from . import network
 
 FAKE_CREATED = "2026-01-02T03:04:05Z"
 
@@ -140,6 +143,11 @@ _MAC: dict[str, tuple[set[str], set[str]]] = {
     "stop": (set(), set()),
     "create": ({"--iphone-version", "--iphone-build", "--device"}, set()),
     "delete": (set(), {"--force"}),
+    "info": (set(), {"--json"}),
+    "config": (
+        {"--network", "--intercept"},
+        {"--no-intercept", "--intercept-block-quic", "--no-intercept-block-quic"},
+    ),
     "snapshot create": (set(), set()),
     "snapshot list": (set(), {"--json"}),
     "snapshot revert": (set(), {"--force"}),
@@ -181,12 +189,18 @@ def _vphone_cli(arguments: list[str], behaviour: dict[str, Any]) -> None:
     if verb == "launch":
         if control_socket.exists():
             raise Failure(f"{names[0]} is running or starting")
+        network.start(folder)
         control_socket.touch()
         _say("vphoned answered after 1s")
     elif verb == "stop":
         if not control_socket.exists():
             _say(f"{names[0]}: not running")
         control_socket.unlink(missing_ok=True)
+        network.stop(folder)
+    elif verb == "info":
+        _say(json.dumps({"name": names[0], "network": network.saved(folder)}))
+    elif verb == "config":
+        _configure(folder, options)
     elif verb == "delete":
         for path in folder.iterdir():
             path.unlink()
@@ -200,6 +214,57 @@ def _vphone_cli(arguments: list[str], behaviour: dict[str, Any]) -> None:
         raise Failure("no such snapshot")
     elif verb == "snapshot delete":
         store.write_text(json.dumps([row for row in snapshots if row["name"] != names[1]]), encoding="utf-8")
+
+
+def _configure(folder: Path, options: dict[str, str]) -> None:
+    value = network.saved(folder) | {"mode": options.get("--network", network.saved(folder)["mode"])}
+    if value["mode"] not in network.MODES:
+        raise Failure("unknown network mode")
+    if value["mode"] != "tunnel" and any("intercept" in name for name in options):
+        raise Failure("Usage: interception requires --network tunnel")
+    if "--intercept" in options:
+        value["intercept"] = options["--intercept"]
+    elif "--no-intercept" in options:
+        value.pop("intercept", None)
+    if "--intercept-block-quic" in options:
+        value["interceptBlockQUIC"] = True
+    elif "--no-intercept-block-quic" in options:
+        value.pop("interceptBlockQUIC", None)
+    network.save(folder, value)
+    _say(f"updated {folder.name}: net={value['mode']}")
+
+
+def _mitmdump(arguments: list[str], behaviour: dict[str, Any]) -> None:
+    """Makes a certificate that is none, and says that it recorded the demo traffic."""
+    from .traffic import demo_rows
+
+    options: dict[str, str] = {}
+    rest = list(arguments)
+    while rest:
+        name, value = rest.pop(0), rest.pop(0)
+        if name == "--set":
+            name, _, value = value.partition("=")
+        options[name] = value
+    if options["--mode"] != "socks5@127.0.0.1:0" or not Path(options["--scripts"]).is_file():
+        raise Failure("Unexpected mode or script")
+    _pause(behaviour, "mitmdump")
+    folder, ready = Path(options["confdir"]), Path(options["vphone_ready"])
+    folder.mkdir()
+    pem = f"-----BEGIN CERTIFICATE-----\n{base64.b64encode(os.urandom(300)).decode()}\n-----END CERTIFICATE-----\n"
+    (folder / "mitmproxy-ca-cert.pem").write_text(pem, encoding="ascii")
+    (folder / "mitmproxy-ca.pem").write_text("not a real private key\n" + pem, encoding="ascii")
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        with Path(options["vphone_output"]).open("a", encoding="utf-8", newline="\n") as stream:
+            for row in demo_rows(time.time()):
+                stream.write(json.dumps(row) + "\n")
+        fresh = ready.with_suffix(".new")
+        fresh.write_text(json.dumps({"port": server.getsockname()[1]}), encoding="utf-8")
+        os.replace(fresh, ready)
+        try:
+            while time.time() < float(options["vphone_until"]) and behaviour.get("fail") != "mitmdump later":
+                time.sleep(0.1)
+        except KeyboardInterrupt:
+            pass
 
 
 def _launcher(arguments: list[str], behaviour: dict[str, Any], state: Path) -> None:
@@ -264,6 +329,8 @@ def main(arguments: list[str]) -> int:
     try:
         if program.name == "vphone-cli":
             _vphone_cli(rest, behaviour)
+        elif program.name == "mitmdump":
+            _mitmdump(rest, behaviour)
         elif program.name == "taskkill.exe":
             if rest[0] != "/PID" or rest[2:] != ["/T", "/F"]:
                 raise Failure("Unexpected taskkill")

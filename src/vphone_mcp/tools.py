@@ -142,6 +142,14 @@ TOOL_METHODS: dict[str, dict[str, tuple[tuple[str, ...], tuple[str, ...]]]] = {
         "apps.list": (("filter", "limit", "cursor"), ("apps", "truncated", "next_cursor")),
         "apps.uninstall": (("bundle_id",), ("uninstalled",)),
     },
+    "capture_start": {
+        "security.ca_list": ((), ("anchors",)),
+        "security.ca_install": (("pem",), ("sha256",)),
+    },
+    "capture_stop": {
+        "security.ca_list": ((), ("anchors",)),
+        "security.ca_remove": (("sha256",), ("removed",)),
+    },
     "clipboard_read": {"clipboard.get": ((), ("text", "has_text", "has_image", "types", "items"))},
     "keychain_list": {"keychain.list": (("class",), ("items",))},
     "keychain_value": {"keychain.get": (("class", "account", "service", "server", "group"), ("value",))},
@@ -261,7 +269,7 @@ class Tools:
                 "new_compared_with_pinned": sorted(live - known),
             }
             status["unsupported_tools"] = sorted(
-                tool for tool, methods in needs.items() if not set(methods) <= live
+                {tool for tool, methods in needs.items() if not set(methods) <= live} | set(phone.driver.lacks)
             )
         try:
             info = phone.call("device.info")

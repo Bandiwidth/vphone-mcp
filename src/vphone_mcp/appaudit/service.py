@@ -46,7 +46,7 @@ def _bad(message: str, hint: str | None = None) -> PhoneError:
     return PhoneError("invalid_value", message, hint=hint)
 
 
-class _Leads:
+class Leads:
     """Hits of the checks, one lead for each rule and file."""
 
     def __init__(self) -> None:
@@ -74,7 +74,7 @@ class _Leads:
                     "places": [],
                 }
                 if row:
-                    lead["saved"] = {k: row[k] for k in ("file", "source", "sha256") if k in row}
+                    lead["saved"] = {k: row[k] for k in ("file", "source", "sha256", "traffic") if k in row}
             lead["count"] += 1
             spot = {"place": place, "quote": quote}
             if spot not in lead["places"] and len(lead["places"]) < _MAX_PLACES:
@@ -86,19 +86,19 @@ class Audits:
         self.tools = tools
         self.machines = tools.machines
 
-    def _session(self, machine: str, session_id: str | None) -> Session:
+    def session(self, machine: str, session_id: str | None) -> Session:
         self.machines.require_allowed(machine)
         current = self.tools.session
         return current if session_id in (None, current.id) else Session.open(current.root, session_id)
 
     def _ledger(self, machine: str, bundle_id: str, session_id: str | None) -> Ledger:
-        session = self._session(machine, session_id)
+        session = self.session(machine, session_id)
         ledger = Ledger(session, machine, check_bundle_id(bundle_id))
         if not ledger.exists:
             raise PhoneError(
                 "nothing_collected",
                 "This session knows nothing about that app.",
-                hint="Call app_collect first, or name an earlier session from audits_list.",
+                hint="Call app_collect or traffic_audit first, or name an earlier session from audits_list.",
             )
         return ledger
 
@@ -191,7 +191,7 @@ class Audits:
         if not app:
             raise PhoneError("nothing_collected", "The app's files are not saved yet.", hint="Call app_collect first.")
         newest: dict[str, Row] = {row["source"]: row for row in session.artifacts(machine)}
-        leads, problems = _Leads(), []
+        leads, problems = Leads(), []
         counts = dict.fromkeys(_CHECKED, 0)
         libraries: dict[tuple[str, ...], Row] = {}
         manifests: list[Row] = []
@@ -316,7 +316,7 @@ class Audits:
             "No lead does not mean that the app is safe.",
         }
 
-    def _check_database(self, session: Session, newest: dict[str, Row], row: Row, label: str, leads: _Leads) -> Row:
+    def _check_database(self, session: Session, newest: dict[str, Row], row: Row, label: str, leads: Leads) -> Row:
         found = self._look_into(session, newest, row, None, 0)
         hits: list[checks.Hit] = []
         for column in found["sensitive_columns"]:
@@ -337,7 +337,7 @@ class Audits:
         )
 
     @staticmethod
-    def _check_log(session: Session, row: Row, process: str, leads: _Leads, counts: dict[str, int]) -> None:
+    def _check_log(session: Session, row: Row, process: str, leads: Leads, counts: dict[str, int]) -> None:
         def hits() -> Iterator[checks.Hit]:
             with session.locate(row).open(encoding="utf-8", errors="replace") as stream:
                 for number, line in enumerate(stream, 1):
@@ -360,7 +360,7 @@ class Audits:
     def _not_checked(app: Row, counts: dict[str, int], problems: list[str], left_out: int) -> list[str]:
         out = [
             "The app's program code",
-            "Network traffic",
+            "Network traffic: traffic_audit checks it",
             "Folders the app shares with other apps",
             "Keychain items",
         ]
@@ -382,7 +382,7 @@ class Audits:
     # MARK: Databases
 
     def database_read(self, machine: str, path: str, sql: str | None, limit: int, session_id: str | None) -> Row:
-        session = self._session(machine, session_id)
+        session = self.session(machine, session_id)
         clean = check_guest_path(path)
         newest = {row["source"]: row for row in session.artifacts(machine)}
         row = newest.get(clean)
@@ -526,7 +526,7 @@ class Audits:
             raise PhoneError(
                 "evidence_not_found",
                 "That is neither a lead of this app nor a file saved from this machine in this session.",
-                hint="Save the file first, or use a lead ID from app_audit.",
+                hint="Save the file first, or use a lead ID from app_audit or traffic_audit.",
             )
         session.locate(rows[-1])
         return {"kind": "file", **{k: rows[-1][k] for k in ("file", "source", "sha256") if k in rows[-1]}}
@@ -561,6 +561,8 @@ class Audits:
             "app": redact({k: ledger.app.get(k) for k in ("name", "version", "time")}),
             "audits": len(ledger.audits),
             "last_audit": ledger.audits[-1].get("time") if ledger.audits else None,
+            "last_traffic_audit": ledger.traffic[-1].get("time") if ledger.traffic else None,
+            "blocked_hosts": redact(ledger.traffic[-1].get("blocked", [])[:50]) if ledger.traffic else [],
             "findings": kept,
             "findings_total": len(findings),
             "leads_not_recorded": kept_leads,
@@ -597,6 +599,7 @@ class Audits:
                                 "bundle_id": ledger.bundle_id,
                                 "app_version": redact(ledger.app.get("version")),
                                 "audits": len(ledger.audits),
+                                "traffic_audits": len(ledger.traffic),
                                 "findings": len(ledger.findings),
                             }
                         )
@@ -655,6 +658,7 @@ class Audits:
             server_version=__version__,
             app=redact(app),
             audit=redact(ledger.audits[-1]) if ledger.audits else None,
+            traffic=redact(ledger.traffic[-1]) if ledger.traffic else None,
             findings=redact(list(ledger.findings.values())),
             leads=redact(ledger.unrecorded()),
             controls=redact(ledger.controls()),

@@ -24,9 +24,11 @@ from ..server import build_server
 from ..session import Session
 from ..socket_driver import VphoneSocketDriver
 from ..tools import Tools
+from ..traffic.capture import Captures
 from .guest import FakeGuest, make_ipa
 from .http_guest import FAKE_ECID, FakeHttpGuest
 from .programs import FakeSystem, note_start
+from .traffic import ThreadLauncher, demo_har
 
 PHONES = {
     "demo-phone": FakeGuest(),
@@ -39,11 +41,14 @@ NEW_PHONE = "demo-new-phone"
 NEW_WINDOWS_PHONE = "demo-new-windows-phone"
 
 
+Parts = tuple[Tools, Control, Lifecycle, Captures]
+
+
 def _not_running() -> PhoneError:
     return PhoneError("not_running", "The phone is stopped.", hint="machine_start starts it.")
 
 
-def build(data: Path, permissions: Permissions, *, delay: float = 1) -> tuple[Tools, Control, Lifecycle]:
+def build(data: Path, permissions: Permissions, *, delay: float = 1) -> Parts:
     library, windows, programs = data / "library", data / "windows" / WINDOWS_PHONE, data / "programs"
     system = FakeSystem(programs, delay=delay)
     running = programs / "windows-running"
@@ -62,6 +67,7 @@ def build(data: Path, permissions: Permissions, *, delay: float = 1) -> tuple[To
     inbox = data / "inbox"
     inbox.mkdir(exist_ok=True)
     (inbox / "hello.ipa").write_bytes(make_ipa())
+    (inbox / "traffic.har").write_text(json.dumps(demo_har()), encoding="utf-8")
     (inbox / "note.txt").write_text("A file for the fake phone.\n", encoding="utf-8")
 
     guests = dict(PHONES)
@@ -105,10 +111,13 @@ def build(data: Path, permissions: Permissions, *, delay: float = 1) -> tuple[To
     control = Control(machines, session, Inbox(inbox))
     app = programs / "vphone-windows"
     app.mkdir(exist_ok=True)
-    for file in (programs / "vphone-cli", app / "vphone.ps1", app / "vphone-make.ps1"):
+    cli, mitmdump = programs / "vphone-cli", programs / "mitmdump"
+    for file in (cli, mitmdump, app / "vphone.ps1", app / "vphone-make.ps1"):
         file.write_text("Stands for the real program, which is not here.\n", encoding="ascii")
-    lifecycle = Lifecycle(control, vphone_cli=programs / "vphone-cli", windows_app=app, system=system)
-    return Tools(machines, session), control, lifecycle
+    lifecycle = Lifecycle(control, vphone_cli=cli, windows_app=app, system=system)
+    launcher = ThreadLauncher(control, lifecycle, mitmdump, system)
+    captures = Captures(control, lifecycle, mitmdump=mitmdump, system=system, launcher=launcher)
+    return Tools(machines, session), control, lifecycle, captures
 
 
 def main() -> None:

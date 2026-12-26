@@ -33,7 +33,8 @@ _NOT_CONNECTED = (
     "客户机代理未连接",
 )
 # vphone's own `tap` and `swipe` requests are left out on purpose: they take pixels, and `input.*` takes points.
-_VERBS = frozenset({"ping", "rpc", "screenshot", "pull", "push"})
+_VERBS = frozenset({"ping", "rpc", "screenshot", "pull", "push", "network"})
+_NETWORK_MODES = (None, "nat", "tunnel")
 
 
 def connect_unix(path: Path, timeout: float) -> socket.socket:
@@ -90,6 +91,7 @@ class VphoneSocketDriver:
     pinned_version = PINNED_VPHONE_VERSION
     image_suffix = ".png"
     tool_methods: dict[str, Any] = {}
+    lacks: tuple[str, ...] = ()
 
     def __init__(self, path: Path, *, connect: Connect = connect_unix, max_reply_bytes: int = MAX_REPLY_BYTES) -> None:
         self._path = path
@@ -129,6 +131,14 @@ class VphoneSocketDriver:
         if type(size) is not int:
             raise PhoneError("bad_reply", "vphone did not report how much it copied.")
         return size
+
+    def network(self, mode: str | None) -> dict[str, Any]:
+        if mode not in _NETWORK_MODES:
+            raise PhoneError("refused", f"This server does not switch a phone's network to {mode!r}.")
+        result = self._request({"t": "network"} | ({"mode": mode} if mode else {}), timeout=60).get("result")
+        if not isinstance(result, dict) or not isinstance(result.get("mode"), str):
+            raise PhoneError("bad_reply", "vphone did not report the phone's network.")
+        return result
 
     @staticmethod
     def _require_file(path: Path) -> None:

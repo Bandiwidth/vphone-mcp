@@ -10,7 +10,7 @@ from typing import Any, TypeVar
 
 from .driver import Capture, PhoneDriver
 from .errors import PhoneError, not_supported
-from .permissions import ACTION_METHODS, CHANGE, DESTROY, Permissions
+from .permissions import ACTION_METHODS, CHANGE, DESTROY, FORCED_CHANGES, Permissions
 
 T = TypeVar("T")
 
@@ -27,6 +27,7 @@ READ_ONLY_METHODS = frozenset(
         "logs.crashes",
         "logs.syslog",
         "methods.list",
+        "security.ca_list",
         "ui.ocr",
         "ui.tree",
         "ui.wait",
@@ -107,7 +108,8 @@ class Phone:
         params = {k: v for k, v in (params or {}).items() if v is not None}
         self.check_action(method, params)
         permission = ACTION_METHODS[method]
-        if permission == DESTROY and self.methods()[method].get("force", "never") != "never":
+        may_force = permission == DESTROY or method in FORCED_CHANGES
+        if may_force and self.methods()[method].get("force", "never") != "never":
             params["force"] = True
         if permission not in (CHANGE, DESTROY):
             return self._retry(lambda: self.driver.rpc(method, params, timeout=timeout))
@@ -117,6 +119,13 @@ class Phone:
         self._permissions.require(CHANGE)
         self.ping()
         return self._once(lambda: self.driver.push(source, guest_path))
+
+    def network(self, mode: str | None = None) -> dict[str, Any]:
+        """The running phone's network, after switching it to `mode` if one is given."""
+        if mode is None:
+            return self._retry(lambda: self.driver.network(None))
+        self._permissions.require(CHANGE)
+        return self._once(lambda: self.driver.network(mode))
 
     @staticmethod
     def _once(action: Callable[[], T]) -> T:
@@ -143,7 +152,8 @@ class Phone:
             return
         if row is None:
             raise not_supported(method)
-        if row.get("force", "never") != "never" and ACTION_METHODS.get(method) != DESTROY:
+        forced = row.get("force", "never") != "never"
+        if forced and ACTION_METHODS.get(method) != DESTROY and method not in FORCED_CHANGES:
             raise PhoneError(
                 "refused", f"This phone says {method} needs confirmation, so this server does not send it."
             )

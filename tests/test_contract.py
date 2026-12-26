@@ -12,13 +12,17 @@ from vphone_mcp.appaudit.service import Audits
 from vphone_mcp.fake.guest import FakeGuest, make_ipa
 from vphone_mcp.fake.http_guest import FakeHttpGuest
 from vphone_mcp.http_driver import VphonedHttpDriver
-from vphone_mcp.permissions import ACTION_METHODS, CHANGE, DESTROY, SECRETS, Permissions
+from vphone_mcp.permissions import ACTION_METHODS, CHANGE, DESTROY, FORCED_CHANGES, SECRETS, Permissions
 from vphone_mcp.phone import READ_ONLY_METHODS
 from vphone_mcp.socket_driver import VphoneSocketDriver
 from vphone_mcp.tools import TOOL_METHODS
 
 DRIVERS = [VphoneSocketDriver, VphonedHttpDriver]
+# Only a traffic capture sends these, for the certificate it made itself.
+FORCED = {"security.ca_install", "security.ca_remove"}
 VERSIONS = [driver.pinned_version for driver in DRIVERS]
+
+PEM = "-----BEGIN CERTIFICATE-----\nAAEC\n-----END CERTIFICATE-----\n"
 
 USES = [
     (tool, method, params, results)
@@ -82,8 +86,12 @@ def test_every_allowed_method_is_used_and_declared():
 def test_every_action_has_the_right_permission(version: str, name: str, permission: str):
     method = catalog.pinned(version)[name]
     assert method.is_mutating == (permission in (CHANGE, DESTROY))
-    # vphone itself asks for force on uninstall. A change that asks for it must not pass as an ordinary one.
-    assert method.force == ("always" if name == "apps.uninstall" else "never")
+    # A change that vphone asks to force must not pass as an ordinary one, unless it is named as such.
+    assert method.force == ("always" if name in FORCED | {"apps.uninstall"} else "never")
+
+
+def test_forced_changes_are_only_the_two_known_ones():
+    assert FORCED_CHANGES == FORCED
 
 
 def test_no_method_of_a_forbidden_kind_is_used():
@@ -140,6 +148,10 @@ def test_tools_send_only_declared_params(tools, control, guest: FakeGuest):
     control.clipboard_read("alpha")
     control.keychain_list("alpha", "genp", 0, 5)
     control.keychain_value("alpha", "genp", "demo@example.com", "DemoNotes", None, None)
+    phone = tools.machines.phone("alpha")
+    sha256 = phone.act("security.ca_install", {"pem": PEM})["sha256"]
+    assert phone.call("security.ca_list")["anchors"][0]["sha256"] == sha256
+    phone.act("security.ca_remove", {"sha256": sha256})
 
     declared: dict[str, set[str]] = {}
     for _, name, params, _ in USES:
@@ -147,7 +159,7 @@ def test_tools_send_only_declared_params(tools, control, guest: FakeGuest):
     sent = [r for r in guest.requests if r["t"] == "rpc"]
     assert {r["method"] for r in sent} == READ_ONLY_METHODS | set(ACTION_METHODS)
     for request in sent:
-        extra = {"force"} if request["method"] == "apps.uninstall" else set()
+        extra = {"force"} if request["method"] in FORCED | {"apps.uninstall"} else set()
         assert set(request["params"]) <= declared[request["method"]] | extra, request["method"]
 
 
@@ -174,6 +186,8 @@ def test_fake_answers_have_the_published_fields(guest: FakeGuest):
         "input.paste": {"text": "a"},
         "input.swipe": {"from": [1, 1], "to": [2, 2]},
         "keychain.get": {"account": "demo@example.com"},
+        "security.ca_install": {"pem": PEM, "force": True},
+        "security.ca_remove": {"sha256": hashlib.sha256(b"\0\1\2").hexdigest(), "force": True},
     }
     params |= {name: {"text": "New note"} for name in ("ui.wait", "ui.wait_gone", "ui.tap_element")}
     params |= {name: {"x": 1, "y": 1} for name in ("input.tap", "input.double_tap", "input.long_press")}

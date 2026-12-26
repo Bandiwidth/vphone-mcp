@@ -35,6 +35,12 @@ _SCOPE = (
     "The automatic checks read files, settings and log lines. They do not run the app, and they do not look at the "
     "app's program code or its network traffic. A check without a result does not prove that the app is safe."
 )
+_SCOPE_WITH_TRAFFIC = (
+    "The automatic checks read files, settings, log lines and recorded network traffic. They do not look at the app's "
+    "program code. Requests were only recorded, never changed or repeated. A check without a result does not prove "
+    "that the app is safe."
+)
+_MAX_ENDPOINTS = 200
 
 
 def plain(value: Any) -> str:
@@ -63,6 +69,7 @@ def build(
     server_version: str,
     app: dict[str, Any],
     audit: dict[str, Any] | None,
+    traffic: dict[str, Any] | None = None,
     findings: list[dict[str, Any]],
     leads: list[dict[str, Any]],
     controls: list[dict[str, Any]],
@@ -83,6 +90,7 @@ def build(
         "server_version": server_version,
         "app": app,
         "audit": audit or {},
+        "traffic": traffic or {},
         "findings": _by_severity(shown),
         "leads": [] if confirmed_only else _by_severity(leads),
         "left_out": {"unconfirmed": len(unconfirmed), "leads": len(leads)} if confirmed_only else None,
@@ -137,6 +145,7 @@ def _blocks(report: dict[str, Any]) -> list[tuple[str, Any]]:
                     [
                         ("Files saved", _time(app.get("time"))),
                         ("Last checked", _time(audit.get("time"))),
+                        ("Traffic checked", _time(report["traffic"].get("time"))),
                         ("Phone", _phone(app)),
                         ("Jailbreak", _jailbreak(app)),
                         ("Runs in", app.get("runs_in")),
@@ -176,7 +185,7 @@ def _blocks(report: dict[str, Any]) -> list[tuple[str, Any]]:
                 f"findings and {left['leads']} results of automatic checks that nobody recorded as a finding.",
             )
         )
-    out.append(("fixed", _SCOPE))
+    out.append(("fixed", _SCOPE_WITH_TRAFFIC if report["traffic"] else _SCOPE))
 
     if report["comparison"]:
         out += _comparison_blocks(report["comparison"])
@@ -192,7 +201,8 @@ def _blocks(report: dict[str, Any]) -> list[tuple[str, Any]]:
             [("text", row["severity"]), ("text", RULES[row["rule"]].title), ("code", row["file"]), ("code", row["id"])]
             for row in report["leads"]
         ]
-        out.append(("table", (["Severity", "Result", "File", "ID"], rows)))
+        out.append(("table", (["Severity", "Result", "File or request", "ID"], rows)))
+    out += _traffic_blocks(report["traffic"])
     out += _coverage_blocks(report)
     libraries = [row for row in audit.get("libraries", []) if isinstance(row, dict)]
     if libraries:
@@ -200,6 +210,48 @@ def _blocks(report: dict[str, Any]) -> list[tuple[str, Any]]:
         out.append(("fixed", "Taken from the app's files. They were not compared with a list of known weaknesses."))
         rows = [[("code", row.get(name)) for name in ("name", "version", "kind")] for row in libraries]
         out.append(("table", (["Name", "Version", "Kind"], rows)))
+    return out
+
+
+def _traffic_blocks(traffic: dict[str, Any]) -> list[tuple[str, Any]]:
+    if not traffic:
+        return []
+    out: list[tuple[str, Any]] = [("h2", "Network traffic")]
+    if traffic["blocked"]:
+        out.append(
+            (
+                "fixed",
+                "The phone refused the capture's certificate for the hosts marked as blocked. Most likely the app pins "
+                "the server's certificate there. That traffic was not seen, so this report says nothing about it.",
+            )
+        )
+    hosts = [
+        [("code", row.get("host")), ("text", str(row.get("state")).capitalize()), ("text", str(row.get("requests")))]
+        for row in traffic["hosts"]
+    ]
+    out.append(("table", (["Host", "State", "Requests"], hosts)))
+    if endpoints := traffic["endpoints"]:
+        rows = [
+            [
+                ("code", row.get("endpoint")),
+                ("text", str(row.get("calls"))),
+                ("text", ", ".join(map(str, row["statuses"])) if isinstance(row.get("statuses"), dict) else ""),
+                ("text", ", ".join(map(str, row["sign_in"])) if isinstance(row.get("sign_in"), list) else "None seen"),
+            ]
+            for row in endpoints[:_MAX_ENDPOINTS]
+        ]
+        out += [("h3", "Endpoints"), ("table", (["Endpoint", "Calls", "Statuses", "Sign-in"], rows))]
+        if len(endpoints) > _MAX_ENDPOINTS:
+            out.append(("fixed", f"{len(endpoints) - _MAX_ENDPOINTS} more endpoints are not listed here."))
+    if traffic["graphql"]:
+        rows = [
+            [("code", row.get("name")), *(("text", str(row.get(name))) for name in ("kind", "calls", "depth"))]
+            for row in traffic["graphql"]
+        ]
+        out += [("h3", "GraphQL operations"), ("table", (["Name", "Kind", "Calls", "Depth"], rows))]
+    if traffic["documents"]:
+        out.append(("fixed", "Descriptions of the API in OpenAPI form, without values, are in the session folder:"))
+        out.append(("table", (["File"], [[("code", name)] for name in traffic["documents"]])))
     return out
 
 
@@ -291,6 +343,10 @@ def _coverage_blocks(report: dict[str, Any]) -> list[tuple[str, Any]]:
         ("table", (["Control", "Requirement", "State", "Automatic checks", "Notes"], rows)),
     ]
     not_checked = [str(text) for text in report["audit"].get("not_checked", [])]
+    if traffic := report["traffic"]:
+        not_checked = [text for text in not_checked if not text.startswith("Network traffic")] + traffic["not_checked"]
+        if not report["audit"]:
+            not_checked.insert(0, "The app's files, settings and log lines")
     if not_checked:
         out += [("h3", "Not checked"), ("list", not_checked)]
     return out
@@ -421,7 +477,8 @@ def _sarif_locations(evidence: list[dict[str, Any]]) -> list[dict[str, Any]]:
     for item in evidence:
         # The label of a log or of the entitlements is not the name of a file.
         label = item.get("label") or ""
-        name = one_line(label if "/" in label else item.get("file") or label)
+        # Neither is an endpoint, although it has slashes.
+        name = one_line(label if "/" in label and not item.get("traffic") else item.get("file") or label)
         if not name:
             continue
         physical: dict[str, Any] = {"artifactLocation": {"uri": percent_encode(name.replace("\\", "/"), safe="/")}}

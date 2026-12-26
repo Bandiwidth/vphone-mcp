@@ -7,6 +7,7 @@ Only a name the user already put in the settings can be used, also for a new mac
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -37,13 +38,15 @@ class Lifecycle:
         self._control = control
         self._audit = control.audit
         self.jobs = Jobs(control.session.root / "jobs", system)
-        self._mac = MacBackend(self.machines, system, vphone_cli)
+        self.mac = MacBackend(self.machines, system, vphone_cli)
         self._windows = WindowsBackend(self.machines, system, windows_app)
+        # Set by the traffic capture: the state of one that is not over yet, by machine.
+        self.open_capture: Callable[[str], str | None] = lambda machine: None
 
     def status(self) -> dict[str, Any]:
         return {
             "programs": {
-                "vphone_cli": str(self._mac.cli) if self._mac.cli else None,
+                "vphone_cli": str(self.mac.cli) if self.mac.cli else None,
                 "vphone_windows": str(self._windows.app) if self._windows.app else None,
                 "vphone_windows_version": self._windows.version(),
             },
@@ -54,7 +57,7 @@ class Lifecycle:
         if permission:
             self.machines.permissions.require(permission)
         self.machines.require_allowed(machine)
-        return self._windows if machine in self.machines.windows else self._mac
+        return self._windows if machine in self.machines.windows else self.mac
 
     # MARK: Running programs
 
@@ -123,6 +126,12 @@ class Lifecycle:
     def machine_stop(self, machine: str) -> dict[str, Any]:
         backend = self._backend(machine, CHANGE)
         backend.require_ready()
+        if self.open_capture(machine) in ("starting", "recording"):
+            raise PhoneError(
+                "capture_open",
+                "Traffic is being recorded. While the phone is off, the capture's certificate cannot be removed.",
+                hint="Call capture_stop first.",
+            )
         return self._carry_out("machine_stop", "change", machine, STOP, backend.stop(machine))
 
     def machine_create(
@@ -167,14 +176,21 @@ class Lifecycle:
         backend = self._backend(machine, permission)
         backend.require_snapshots()
         backend.require_ready()
-        return self._mac
+        return self.mac
 
     def snapshots_list(self, machine: str) -> dict[str, Any]:
         rows = self._snapshots(machine).snapshots(machine)
         return {"machine": machine, "snapshots": rows}
 
     def snapshot_create(self, machine: str, name: str) -> dict[str, Any]:
-        command = self._snapshots(machine, CHANGE).snapshot_create(machine, name)
+        mac = self._snapshots(machine, CHANGE)
+        if self.open_capture(machine):
+            raise PhoneError(
+                "capture_open",
+                "A traffic capture is not cleaned up yet, so the snapshot could keep its certificate.",
+                hint="Start the phone and call capture_stop. Then stop it and take the snapshot.",
+            )
+        command = mac.snapshot_create(machine, name)
         return self._carry_out("snapshot_create", "change", machine, "snapshot", command, snapshot=name)
 
     def snapshot_revert(self, machine: str, name: str, token: str | None) -> dict[str, Any]:
@@ -211,7 +227,7 @@ class Lifecycle:
         backend = self._backend(machine, DESTROY)
         backend.require_delete()
         backend.require_ready()
-        mac, action = self._mac, ("machine_delete", machine)
+        mac, action = self.mac, ("machine_delete", machine)
         expected = self._control.redeem(token, action)
         folder = self.machines.folder(machine)
         mac.require_not_running(machine)

@@ -39,6 +39,8 @@ class PhoneDriver(Protocol):
     image_suffix: str
     # Methods the driver itself needs for a tool, by tool name.
     tool_methods: Mapping[str, MethodUse]
+    # Tools that this way to reach a phone cannot offer, whatever the phone's own methods are.
+    lacks: tuple[str, ...]
 
     def ping(self) -> None:
         """Return when the phone's agent answers."""
@@ -54,6 +56,9 @@ class PhoneDriver(Protocol):
 
     def push(self, source: Path, guest_path: str) -> int:
         """Copy one file to the phone, replacing what is there, and return its size in bytes."""
+
+    def network(self, mode: str | None) -> dict[str, Any]:
+        """How the running phone reaches the network, after switching to `mode` if one is given."""
 
 
 def dropped() -> PhoneError:

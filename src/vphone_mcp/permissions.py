@@ -38,6 +38,8 @@ ACTION_METHODS: dict[str, str] = {
     "input.tap": CHANGE,
     "input.type": CHANGE,
     "screen.unlock": CHANGE,
+    "security.ca_install": CHANGE,
+    "security.ca_remove": CHANGE,
     "ui.tap_element": CHANGE,
     "apps.uninstall": DESTROY,
     "files.remove": DESTROY,
@@ -45,6 +47,10 @@ ACTION_METHODS: dict[str, str] = {
     "keychain.list": KEYCHAIN_LIST,
     "keychain.get": KEYCHAIN_VALUE,
 }
+
+# vphone asks for force on these, although nothing is lost by them. Only a traffic capture sends them, and only for
+# the certificate it made itself.
+FORCED_CHANGES = frozenset({"security.ca_install", "security.ca_remove"})
 
 
 def _switch(env: Mapping[str, str], name: str) -> bool:

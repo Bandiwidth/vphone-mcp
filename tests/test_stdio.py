@@ -24,6 +24,7 @@ READ_TOOLS = {
     "vphone_apps_list",
     "vphone_audit_status",
     "vphone_audits_list",
+    "vphone_capture_status",
     "vphone_crashes_list",
     "vphone_database_read",
     "vphone_file_pull",
@@ -39,14 +40,24 @@ READ_TOOLS = {
     "vphone_server_status",
     "vphone_snapshots_list",
     "vphone_task_status",
+    "vphone_traffic_list",
+    "vphone_traffic_read",
     "vphone_ui_wait",
 }
 # These write to the session folder on this computer and are always on.
-NOTES_TOOLS = {"vphone_coverage_set", "vphone_finding_record", "vphone_report_write"}
+NOTES_TOOLS = {
+    "vphone_coverage_set",
+    "vphone_finding_record",
+    "vphone_report_write",
+    "vphone_traffic_audit",
+    "vphone_traffic_import",
+}
 CHANGE_TOOLS = {
     "vphone_app_install",
     "vphone_app_launch",
     "vphone_app_terminate",
+    "vphone_capture_start",
+    "vphone_capture_stop",
     "vphone_creation_cancel",
     "vphone_file_copy",
     "vphone_file_move",
@@ -188,6 +199,36 @@ def test_an_app_can_be_audited_and_reported(tmp_path: Path):
     with_server(["-m", "vphone_mcp.fake.demo", "--data", str(tmp_path)], check)
 
 
+def test_traffic_can_be_recorded_audited_and_reported(tmp_path: Path):
+    """The plan's check for phase 7, with the fake phone and the stand-in for mitmdump."""
+
+    async def check(session: ClientSession) -> None:
+        call = functools.partial(call_on, session, "demo-phone")
+        assert (await call("capture_start", minutes=5))["state"] == "recording"
+        assert (await call("capture_status"))["state"] == "recording"
+        assert (await call("traffic_list"))["files"][0]["recording"]
+        stopped = await call("capture_stop")
+        assert stopped["state"] == "stopped" and stopped["network_restored"] and stopped["certificate_removed"]
+        hosts = {row["host"]: row["state"] for row in (await call("traffic_list"))["hosts"]}
+        assert hosts["api.example.com"] == "readable" and hosts["pinned.example.com"] == "blocked"
+
+        windows = functools.partial(call_on, session, "demo-windows-phone")
+        refused = await session.call_tool("vphone_capture_start", {"machine": "demo-windows-phone"})
+        assert refused.isError and "not_supported" in refused.content[0].text
+        assert (await windows("capture_status"))["supported"] is False
+        assert "capture_start" in (await windows("machine_status"))["unsupported_tools"]
+        await windows("traffic_import", file="traffic.har")
+        for on in (call, windows):
+            app = {"bundle_id": "com.example.demonotes"}
+            assert (await on("traffic_audit", hosts=["*.example.com"], **app))["leads"]
+            for file in (await on("report_write", **app))["files"].values():
+                text = Path(file["path"]).read_text(encoding="utf-8")
+                assert "Sign-in does not use PKCE" in text and "not-a-real" not in text
+
+    args = ["-m", "vphone_mcp.fake.demo", "--data", str(tmp_path), "--allow-everything"]
+    with_server(args, check)
+
+
 def test_an_app_can_be_installed_driven_and_removed(tmp_path: Path):
     async def check(session: ClientSession) -> None:
         for machine in ("demo-phone", "demo-windows-phone"):
@@ -295,9 +336,7 @@ def test_real_server_starts_without_a_phone(tmp_path: Path):
     phone.mkdir()
     (phone / "ecid").write_text("0x1", encoding="ascii")
     env = {
-        "VPHONE_MCP_WINDOWS_PHONES": json.dumps(
-            {"windows": {"folder": str(phone), "port": server.getsockname()[1]}}
-        ),
+        "VPHONE_MCP_WINDOWS_PHONES": json.dumps({"windows": {"folder": str(phone), "port": server.getsockname()[1]}}),
         "VPHONE_MCP_LIBRARY": str(tmp_path),
         "VPHONE_MCP_WINDOWS_APP": str(tmp_path / "no-such-app"),
         "VPHONE_MCP_ALLOWED_MACHINES": "mine",

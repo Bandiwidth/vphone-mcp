@@ -66,6 +66,7 @@ class System:
             shell=False,
             env=child_environment(),
             timeout=timeout,
+            umask=self._umask,
             check=False,
             creationflags=_CREATE_NO_WINDOW if os.name == "nt" else 0,
         )

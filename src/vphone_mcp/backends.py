@@ -20,6 +20,7 @@ from .emulator import has_record
 from .errors import PhoneError
 from .jobs import Job, Jobs, read_log
 from .machines import ENV_VPHONE_CLI, ENV_WINDOWS_APP, Machines
+from .redact import redact_text
 from .system import GIB, System
 
 GB = 10**9
@@ -131,6 +132,39 @@ class MacBackend:
     def stop(self, name: str) -> Command:
         self._machines.folder(name)
         return self._command("stop", names=(name,))
+
+    # MARK: Network
+
+    def network(self, name: str) -> dict[str, Any]:
+        """The network setting saved for a machine. A password in it is not shown by vphone."""
+        self._machines.folder(name)
+        output = self._ask(self._command("info", options=("--json",), names=(name,)), "read the network setting")
+        try:
+            network = json.loads(output)["network"]
+            if not isinstance(network["mode"], str):
+                raise TypeError
+        except (ValueError, TypeError, KeyError):
+            raise PhoneError("bad_reply", "vphone-cli's answer about the machine has another form.") from None
+        return network
+
+    def set_network(self, name: str, mode: str, *, proxy_port: int | None = None, block_quic: bool = False) -> None:
+        """Save a machine's network setting. vphone clears all of its proxy settings when the mode is not tunnel."""
+        self._machines.folder(name)
+        options = ["--network", mode]
+        if mode == "tunnel":
+            options += ["--intercept", f"socks5://127.0.0.1:{proxy_port}"] if proxy_port else ["--no-intercept"]
+            options.append("--intercept-block-quic" if block_quic else "--no-intercept-block-quic")
+        self._ask(self._command("config", options=tuple(options), names=(name,)), "save the network setting")
+
+    def _ask(self, command: Command, what: str) -> str:
+        try:
+            code, output, problem = self._system.capture(command(Path()), timeout=60)
+        except (OSError, subprocess.SubprocessError):
+            raise PhoneError("command_failed", f"vphone-cli did not {what}.") from None
+        if code != 0:
+            said = {"output": redact_text(problem[-1000:])}
+            raise PhoneError("command_failed", f"vphone-cli did not {what}.", details=said)
+        return output
 
     # MARK: Creation
 

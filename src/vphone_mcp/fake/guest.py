@@ -10,6 +10,7 @@ It opens no port: each connection is one end of an in-process socket pair.
 from __future__ import annotations
 
 import base64
+import hashlib
 import io
 import json
 import plistlib
@@ -29,6 +30,7 @@ from typing import Any
 
 from .. import PINNED_VPHONE_VERSION
 from ..catalog import Method, pinned
+from . import network
 
 _TYPES: dict[str, tuple[type, ...]] = {
     "string": (str,),
@@ -265,6 +267,9 @@ class FakeGuest:
         self.clipboard = "not-a-real-clipboard-secret"
         self.keychain = {("genp", "demo@example.com", "DemoNotes"): "not-a-real-keychain-secret"}
         self.typed = ""
+        # Certificates someone made the phone trust, by the SHA-256 of their content.
+        self.anchors: dict[str, str] = {}
+        self.folder: Path | None = None
         self.touches: list[dict[str, Any]] = []
         self.requests: list[dict[str, Any]] = []
         # Each entry spoils one request, in order: drop, drop_mid_reply, not_connected, mid_call_drop, paused,
@@ -275,7 +280,8 @@ class FakeGuest:
 
     # MARK: Connection
 
-    def connect(self, _path: Path, timeout: float) -> socket.socket:
+    def connect(self, path: Path, timeout: float) -> socket.socket:
+        self.folder = path.parent if path.is_absolute() else None
         client, server = socket.socketpair()
         client.settimeout(timeout)
         threading.Thread(target=self.serve, args=(server,), daemon=True).start()
@@ -347,6 +353,10 @@ class FakeGuest:
                 self.files[request["path"]] = data
                 result = {"path": request["path"], "local": request["local"], "size": len(data)}
                 return {"ok": True, "result": result}
+            if verb == "network" and self.folder:
+                if "mode" in request:
+                    network.switch(self.folder, request["mode"])
+                return {"ok": True, "result": network.describe(self.folder)}
             return {"ok": False, "error": f"unknown command: {verb}"}
         except GuestRefusal as refusal:
             detail = {"code": refusal.code, "message": str(refusal)}
@@ -750,6 +760,21 @@ class FakeGuest:
         return {"path": params["path"], "removed": True}
 
     # MARK: Secrets
+
+    def _security_ca_install(self, params: dict[str, Any]) -> dict[str, Any]:
+        content = base64.b64decode("".join(params["pem"].split("-----")[2].split()))
+        sha256 = hashlib.sha256(content).hexdigest()
+        self.anchors[sha256] = "mitmproxy"
+        return {"sha256": sha256, "subject": "mitmproxy", "domain": "user"}
+
+    def _security_ca_list(self, _: dict[str, Any]) -> dict[str, Any]:
+        return {"anchors": [{"sha256": sha256, "subject": name} for sha256, name in self.anchors.items()]}
+
+    def _security_ca_remove(self, params: dict[str, Any]) -> dict[str, Any]:
+        if params["sha256"] not in self.anchors:
+            raise GuestRefusal("not_found", "No such certificate")
+        del self.anchors[params["sha256"]]
+        return {"removed": True, "sha256": params["sha256"]}
 
     def _clipboard_get(self, _: dict[str, Any]) -> dict[str, Any]:
         return {

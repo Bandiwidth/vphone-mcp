@@ -26,6 +26,7 @@ ENV_ARTIFACTS = "VPHONE_MCP_ARTIFACTS"
 ENV_INBOX = "VPHONE_MCP_INBOX"
 ENV_VPHONE_CLI = "VPHONE_MCP_VPHONE_CLI"
 ENV_WINDOWS_APP = "VPHONE_MCP_WINDOWS_APP"
+ENV_MITMDUMP = "VPHONE_MCP_MITMDUMP"
 
 _NAME = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}")
 
@@ -96,6 +97,7 @@ class Config:
     permissions: Permissions
     vphone_cli: Path | None = None
     windows_app: Path | None = None
+    mitmdump: Path | None = None
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] = os.environ) -> Config:
@@ -118,7 +120,8 @@ class Config:
         cli, app = _program(env, ENV_VPHONE_CLI), _program(env, ENV_WINDOWS_APP)
         if app is None and env.get("LOCALAPPDATA"):
             app = Path(env["LOCALAPPDATA"]) / "Programs" / "vphone-windows"
-        return cls(paths[0], names, paths[1], windows, paths[2], Permissions.from_env(env), cli, app)
+        proxy = _program(env, ENV_MITMDUMP)
+        return cls(paths[0], names, paths[1], windows, paths[2], Permissions.from_env(env), cli, app, proxy)
 
 
 class Machines:

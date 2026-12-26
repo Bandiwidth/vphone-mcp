@@ -8,15 +8,12 @@ from __future__ import annotations
 import json
 import os
 import re
-import threading
-import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any
 
-from ..errors import PhoneError
+from ..locks import locked
 from ..redact import redact
 from ..session import Session, read_rows
 from .rules import CONTROLS, RULES, SEVERITIES
@@ -37,50 +34,10 @@ TEXT_FIELDS = (
 )
 # What a reader of the report needs before a finding is complete.
 NEEDED = ("title", "severity", "masvs", "details", "impact", "affected", "steps", "fix", "evidence")
-_LOCK_SECONDS = 10
-_thread_lock = threading.Lock()
 
 
 def now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
-
-
-@contextmanager
-def _locked(path: Path) -> Iterator[None]:
-    """Keeps other threads and other servers with the same sessions folder out."""
-    with _thread_lock, os.fdopen(os.open(path, os.O_RDWR | os.O_CREAT, 0o600), "r+b") as stream:
-        if os.name == "nt":
-            import msvcrt
-
-            def attempt() -> None:
-                stream.seek(0)
-                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
-
-            def release() -> None:
-                stream.seek(0)
-                msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
-        else:
-            import fcntl
-
-            def attempt() -> None:
-                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
-
-            def release() -> None:
-                fcntl.flock(stream, fcntl.LOCK_UN)
-
-        deadline = time.monotonic() + _LOCK_SECONDS
-        while True:
-            try:
-                attempt()
-                break
-            except OSError:
-                if time.monotonic() > deadline:
-                    raise PhoneError("busy", "Another server is writing to this audit.", retryable=True) from None
-                time.sleep(0.05)
-        try:
-            yield
-        finally:
-            release()
 
 
 class Ledger:
@@ -88,6 +45,7 @@ class Ledger:
         self.session, self.machine, self.bundle_id = session, machine, bundle_id
         self.app: dict[str, Any] = {}
         self.audits: list[dict[str, Any]] = []
+        self.traffic: list[dict[str, Any]] = []
         self.findings: dict[str, dict[str, Any]] = {}
         self.coverage: dict[str, dict[str, Any]] = {}
         self.damaged = 0
@@ -96,10 +54,11 @@ class Ledger:
 
     @property
     def exists(self) -> bool:
-        return bool(self.app or self.audits or self.findings or self.coverage)
+        return bool(self.app or self.audits or self.traffic or self.findings or self.coverage)
 
     def load(self) -> None:
-        self.app, self.audits, self.findings, self.coverage, self.damaged = {}, [], {}, {}, 0
+        self.app, self.audits, self.traffic, self.findings, self.coverage = {}, [], [], {}, {}
+        self.damaged = 0
         if not (self.session.folder / self._name).exists():
             return
         rows, self.damaged = read_rows(self.session.inside(self._name))
@@ -109,6 +68,8 @@ class Ledger:
                 self.app = row
             elif kind == "audit" and isinstance(row.get("observations"), list):
                 self.audits.append(row)
+            elif kind == "traffic" and _is_traffic(row):
+                self.traffic.append(row)
             elif kind == "finding" and _is_finding(row):
                 self.findings[row["id"]] = row
             elif kind == "coverage" and row.get("control") in CONTROLS and row.get("status") in COVERAGE:
@@ -120,7 +81,7 @@ class Ledger:
     def writing(self) -> Iterator[None]:
         """Loads the newest state and holds the lock, so that two writers cannot use one finding number."""
         folder = self.session.kind_folder(self.machine, "audits")
-        with _locked(folder / ".lock"):
+        with locked(folder / ".lock", "Another server is writing to this audit."):
             self.load()
             yield
 
@@ -143,11 +104,15 @@ class Ledger:
 
     def observations(self) -> dict[str, dict[str, Any]]:
         """All leads of all audits, each as last seen."""
-        return {row["id"]: row for audit in self.audits for row in audit["observations"] if _is_observation(row)}
+        audits = (*self.audits, *self.traffic)
+        return {row["id"]: row for audit in audits for row in audit["observations"] if _is_observation(row)}
+
+    def _last(self) -> list[dict[str, Any]]:
+        """The last audit of the files and the last one of the traffic. Neither replaces the other."""
+        return [*self.audits[-1:], *self.traffic[-1:]]
 
     def newest(self) -> dict[str, dict[str, Any]]:
-        rows = self.audits[-1]["observations"] if self.audits else []
-        return {row["id"]: row for row in rows if _is_observation(row)}
+        return {row["id"]: row for audit in self._last() for row in audit["observations"] if _is_observation(row)}
 
     def unrecorded(self) -> list[dict[str, Any]]:
         used = {name for finding in self.findings.values() for name in leads_of(finding)}
@@ -162,7 +127,7 @@ class Ledger:
         leads: dict[str, int] = {}
         for row in self.unrecorded():
             leads[row["masvs"]] = leads.get(row["masvs"], 0) + 1
-        checked = set(self.audits[-1].get("controls_checked", [])) if self.audits else set()
+        checked = {control for audit in self._last() for control in audit.get("controls_checked", [])}
         rows = []
         for control, title in CONTROLS.items():
             said = self.coverage.get(control, {})
@@ -190,6 +155,17 @@ def _is_finding(row: dict[str, Any]) -> bool:
         and all(isinstance(row.get(name, []), list) for name in ("steps", "evidence"))
         and all(isinstance(item, dict) for item in row.get("evidence", []))
         and isinstance(row.get("cvss_score"), (int, float, type(None)))
+    )
+
+
+def _is_traffic(row: dict[str, Any]) -> bool:
+    texts = ("blocked", "not_checked", "documents", "controls_checked")
+    tables = ("hosts", "endpoints", "graphql")
+    return (
+        isinstance(row.get("observations"), list)
+        and all(isinstance(row.get(name), list) for name in (*texts, *tables))
+        and all(isinstance(item, str) for name in texts for item in row[name])
+        and all(isinstance(item, dict) for name in tables for item in row[name])
     )
 
 
