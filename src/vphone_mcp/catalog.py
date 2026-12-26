@@ -1,4 +1,4 @@
-"""The method list vphone publishes for its pinned version.
+"""The method lists vphone publishes for the pinned versions, one for each way to reach a phone.
 
 This is a reference for tests, the fake guest and method search. What a phone can do is decided by the
 phone's own `methods.list`, never by this file.
@@ -7,7 +7,7 @@ phone's own `methods.list`, never by this file.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from functools import lru_cache
+from functools import cache
 from importlib.resources import files
 
 from . import PINNED_VPHONE_VERSION
@@ -83,7 +83,7 @@ def parse(text: str) -> dict[str, Method]:
     return methods
 
 
-@lru_cache(maxsize=1)
-def pinned() -> dict[str, Method]:
-    source = files("vphone_mcp") / "data" / f"methods-{PINNED_VPHONE_VERSION}.tsv"
+@cache
+def pinned(version: str = PINNED_VPHONE_VERSION) -> dict[str, Method]:
+    source = files("vphone_mcp") / "data" / f"methods-{version}.tsv"
     return parse(source.read_text(encoding="utf-8"))

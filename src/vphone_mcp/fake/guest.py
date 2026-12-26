@@ -1,4 +1,4 @@
-"""A stand-in for `vphone.sock`, built from vphone's published method list.
+"""A stand-in for a phone, built from vphone's published method list. This class speaks `vphone.sock`.
 
 It admits requests by the catalog's rules (unknown method, missing or undeclared params, wrong types, missing
 force) and answers with invented data. Row contents follow vphone's source where it states them. The exact
@@ -23,6 +23,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from .. import PINNED_VPHONE_VERSION
 from ..catalog import Method, pinned
 
 _TYPES: dict[str, tuple[type, ...]] = {
@@ -124,6 +125,9 @@ def _apps() -> list[dict[str, Any]]:
 
 
 class FakeGuest:
+    version = PINNED_VPHONE_VERSION
+    udid = "00000000-FAKE"
+
     def __init__(
         self,
         *,
@@ -131,7 +135,7 @@ class FakeGuest:
         missing_params: frozenset[tuple[str, str]] = frozenset(),
         guest_files: dict[str, bytes] | None = None,
     ) -> None:
-        self.catalog: dict[str, Method] = {k: v for k, v in pinned().items() if k not in missing}
+        self.catalog: dict[str, Method] = {k: v for k, v in pinned(self.version).items() if k not in missing}
         self.missing_params = missing_params
         self.files = demo_files() if guest_files is None else guest_files
         self.requests: list[dict[str, Any]] = []
@@ -308,7 +312,7 @@ class FakeGuest:
             "ios_version": "27.0.1",
             "ios_build": "24A446",
             "device_name": {"name": "Fake iPhone"},
-            "udid": "00000000-FAKE",
+            "udid": self.udid,
             "battery": {"level": 80, "charging": False},
             "jailbreak": {"installed": False},
             "lock": {"locked": False},

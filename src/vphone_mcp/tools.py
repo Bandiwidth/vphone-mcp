@@ -11,10 +11,18 @@ from pathlib import Path
 from typing import Any
 from xml.parsers.expat import ExpatError
 
-from . import PINNED_VPHONE_COMMIT, PINNED_VPHONE_VERSION, __version__, catalog
+from . import (
+    PINNED_VPHONE_COMMIT,
+    PINNED_VPHONE_VERSION,
+    PINNED_WINDOWS_VERSION,
+    PINNED_WINDOWS_VPHONED_COMMIT,
+    PINNED_WINDOWS_VPHONED_VERSION,
+    __version__,
+    catalog,
+)
 from .errors import PhoneError
 from .guest_path import check_guest_path
-from .machines import ENV_ALLOWED, Machines
+from .machines import ENV_ALLOWED, ENV_WINDOWS, Machines
 from .phone import READ_ONLY_METHODS, Phone
 from .redact import MARK, redact, redact_text
 from .session import Session
@@ -132,9 +140,14 @@ class Tools:
             "server_version": __version__,
             "read_only": True,
             "pinned_vphone": {"version": PINNED_VPHONE_VERSION, "commit": PINNED_VPHONE_COMMIT},
+            "pinned_vphone_windows": {
+                "version": PINNED_WINDOWS_VERSION,
+                "vphoned_version": PINNED_WINDOWS_VPHONED_VERSION,
+                "vphoned_commit": PINNED_WINDOWS_VPHONED_COMMIT,
+            },
             "library": {"path": str(library), "exists": library.is_dir()},
             "allowed_machines": list(self.machines.allowed),
-            "allowlist_setting": ENV_ALLOWED,
+            "allowlist_settings": [ENV_ALLOWED, ENV_WINDOWS],
             "session": {"id": self.session.id, "folder": str(self.session.folder)},
         }
 
@@ -148,7 +161,8 @@ class Tools:
             "machine": machine,
             "connection": phone.driver.kind,
             "vphone_version": version,
-            "matches_pinned_version": None if version is None else version == PINNED_VPHONE_VERSION,
+            "pinned_version": phone.driver.pinned_version,
+            "matches_pinned_version": None if version is None else version == phone.driver.pinned_version,
         }
         try:
             phone.ping()
@@ -160,14 +174,15 @@ class Tools:
         except PhoneError as error:
             status["methods"] = {"problem": error.to_dict()}
         else:
-            known = set(catalog.pinned())
+            known = set(catalog.pinned(phone.driver.pinned_version))
+            needs = TOOL_METHODS | phone.driver.tool_methods
             status["methods"] = {
                 "count": len(live),
                 "missing_compared_with_pinned": sorted(known - live),
                 "new_compared_with_pinned": sorted(live - known),
             }
             status["unsupported_tools"] = sorted(
-                tool for tool, methods in TOOL_METHODS.items() if not set(methods) <= live
+                tool for tool, methods in needs.items() if not set(methods) <= live
             )
         try:
             info = phone.call("device.info")
@@ -181,7 +196,9 @@ class Tools:
         words = query.casefold().split()
         pinned = catalog.pinned()
         if machine is not None:
-            live = self.machines.phone(machine).methods()
+            phone = self.machines.phone(machine)
+            pinned = catalog.pinned(phone.driver.pinned_version)
+            live = phone.methods()
             rows = [
                 {
                     "name": name,
@@ -217,7 +234,7 @@ class Tools:
 
     def screenshot(self, machine: str, full_resolution: bool) -> tuple[dict[str, Any], bytes | None, str | None]:
         phone = self.machines.phone(machine)
-        path = self.session.new_file(machine, "screenshots", "screen.png")
+        path = self.session.new_file(machine, "screenshots", f"screen{phone.driver.image_suffix}")
         capture = phone.screenshot(path)
         artifact = self.session.record(path, machine=machine, tool="screenshot", source="screen")
         image = capture.preview

@@ -18,7 +18,7 @@ def main() -> None:
         config = Config.from_env()
     except ValueError as error:
         sys.exit(f"vphone-mcp: {error}")
-    tools = Tools(Machines(config.library, config.allowed), Session(config.artifacts))
+    tools = Tools(Machines(config.library, config.allowed, config.windows), Session(config.artifacts))
     build_server(tools).run(transport="stdio")
 
 

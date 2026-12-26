@@ -15,8 +15,9 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from .driver import Capture
-from .errors import PhoneError, not_supported
+from . import PINNED_VPHONE_VERSION
+from .driver import Capture, dropped, guest_refusal, not_connected, reply_too_large
+from .errors import PhoneError
 
 MAX_REQUEST_BYTES = 1 << 20
 MAX_REPLY_BYTES = 16 << 20
@@ -85,6 +86,9 @@ def connect_unix(path: Path, timeout: float) -> socket.socket:
 
 class VphoneSocketDriver:
     kind = "vphone.sock"
+    pinned_version = PINNED_VPHONE_VERSION
+    image_suffix = ".png"
+    tool_methods: dict[str, Any] = {}
 
     def __init__(self, path: Path, *, connect: Connect = connect_unix, max_reply_bytes: int = MAX_REPLY_BYTES) -> None:
         self._path = path
@@ -136,7 +140,7 @@ class VphoneSocketDriver:
         except TimeoutError:
             raise PhoneError("timeout", f"The phone did not answer within {timeout:g} seconds.") from None
         except OSError:
-            raise _dropped() from None
+            raise dropped() from None
         return _check(raw)
 
     def _read_line(self, connection: socket.socket, deadline: float) -> bytes:
@@ -148,21 +152,13 @@ class VphoneSocketDriver:
             connection.settimeout(remaining)
             chunk = connection.recv(65536)
             if not chunk:
-                raise _dropped()
+                raise dropped()
             end = chunk.find(b"\n")
             buffer += chunk if end < 0 else chunk[:end]
             if len(buffer) > self._max_reply_bytes:
-                raise PhoneError(
-                    "reply_too_large",
-                    f"The reply is larger than {self._max_reply_bytes} bytes and was discarded.",
-                    hint="Ask for less: a smaller limit, max_lines or max_elements, or a narrower filter.",
-                )
+                raise reply_too_large(self._max_reply_bytes)
             if end >= 0:
                 return bytes(buffer)
-
-
-def _dropped() -> PhoneError:
-    return PhoneError("connection_dropped", "The connection closed before the whole reply arrived.", retryable=True)
 
 
 def _decode_image(value: Any) -> bytes | None:
@@ -187,20 +183,5 @@ def _check(raw: bytes) -> dict[str, Any]:
     guest = reply.get("guest_error") if isinstance(reply.get("guest_error"), dict) else {}
     message = str(guest.get("message") or reply.get("error") or "The phone refused the request.")
     if any(text in message.lower() for text in _NOT_CONNECTED):
-        raise PhoneError(
-            "not_connected",
-            "The phone is running, but its agent is not connected.",
-            hint="It may still be starting. If this happens only for one large request, ask for less at a time.",
-            retryable=True,
-        )
-    # vphoned gives an unknown method the same code as a missing file, so the text decides.
-    prefix = "unknown method: "
-    if message.lower().startswith(prefix):
-        raise not_supported(message[len(prefix) :].strip())
-    code = guest.get("code")
-    hint = guest.get("hint")
-    raise PhoneError(
-        f"phone_{code}" if isinstance(code, str) else "phone_error",
-        message[:2000],
-        hint=hint[:1000] if isinstance(hint, str) else None,
-    )
+        raise not_connected()
+    raise guest_refusal(message, guest.get("code"), guest.get("hint"))

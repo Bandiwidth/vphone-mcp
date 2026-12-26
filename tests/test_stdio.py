@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import socket
 import sys
 from pathlib import Path
 
@@ -59,6 +60,13 @@ def test_demo_server(tmp_path: Path):
         failed, content = await call("vphone_screen_text", machine="demo-old-phone", mode="ocr")
         assert failed and "ui.ocr is not supported on this phone." in content[0].text
 
+        failed, content = await call("vphone_machine_status", machine="demo-windows-phone")
+        status = json.loads(content[0].text)
+        assert not failed and status["reachable"] and status["pinned_version"] == "2.20.0"
+
+        failed, content = await call("vphone_screenshot", machine="demo-windows-phone")
+        assert not failed and content[1].mimeType == "image/jpeg"
+
         failed, content = await call("vphone_apps_list", machine="private-phone")
         assert failed and "machine_not_allowed" in content[0].text
 
@@ -73,15 +81,28 @@ def test_real_server_starts_without_a_phone(tmp_path: Path):
 
     async def check(session: ClientSession) -> None:
         status = json.loads((await session.call_tool("vphone_server_status", {})).content[0].text)
-        assert status["allowed_machines"] == ["mine"]
+        assert status["allowed_machines"] == ["mine", "windows"]
         result = await session.call_tool("vphone_machine_status", {"machine": "mine"})
         problem = json.loads(result.content[0].text)["problem"]["code"]
         assert problem == ("unsupported_platform" if sys.platform == "win32" else "not_running")
 
+        problem = await session.call_tool("vphone_machine_status", {"machine": "windows"})
+        code = json.loads(problem.content[0].text)["problem"]["code"]
+        assert code == ("wrong_phone" if sys.platform == "win32" else "unsupported_platform")
+
+    # A listener of this test's own stands where the phone's port should be.
+    server = socket.create_server(("127.0.0.1", 0))
+    phone = tmp_path / "windows"
+    phone.mkdir()
+    (phone / "ecid").write_text("0x1", encoding="ascii")
     env = {
+        "VPHONE_MCP_WINDOWS_PHONES": json.dumps(
+            {"windows": {"folder": str(phone), "port": server.getsockname()[1]}}
+        ),
         "VPHONE_MCP_LIBRARY": str(tmp_path),
         "VPHONE_MCP_ALLOWED_MACHINES": "mine",
         "VPHONE_MCP_ARTIFACTS": str(tmp_path / "sessions"),
     }
-    with_server(["-m", "vphone_mcp"], check, env)
+    with server:
+        with_server(["-m", "vphone_mcp"], check, env)
     assert not (tmp_path / "sessions").exists()

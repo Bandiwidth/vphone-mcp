@@ -24,6 +24,11 @@ def fails(code: str, action, *args, **kwargs) -> PhoneError:
     return caught.value
 
 
+@pytest.fixture
+def guest() -> FakeGuest:
+    return FakeGuest()
+
+
 # MARK: Dropped and broken connections
 
 

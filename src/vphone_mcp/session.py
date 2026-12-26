@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from . import PINNED_VPHONE_VERSION, __version__
+from . import PINNED_VPHONE_VERSION, PINNED_WINDOWS_VPHONED_VERSION, __version__
 from .errors import PhoneError
 
 FORMAT = "vphone-mcp-session/1"
@@ -89,6 +89,7 @@ class Session:
                 "created": _now(),
                 "server_version": __version__,
                 "pinned_vphone_version": PINNED_VPHONE_VERSION,
+                "pinned_windows_vphoned_version": PINNED_WINDOWS_VPHONED_VERSION,
             },
         )
 

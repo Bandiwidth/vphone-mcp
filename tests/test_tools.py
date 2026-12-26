@@ -9,14 +9,19 @@ from vphone_mcp.errors import PhoneError
 from vphone_mcp.fake.guest import DEMO_CRASH, DEMO_DATA, FakeGuest
 from vphone_mcp.tools import MAX_READ_BYTES, MAX_REPLY_CHARS, Tools
 
+on_mac = pytest.mark.parametrize("platform", ["mac"], indirect=True)
+on_windows = pytest.mark.parametrize("platform", ["windows"], indirect=True)
 
-def test_machine_status(tools: Tools, library: Path):
+
+def test_machine_status(tools: Tools, library: Path, platform: str):
     (library / "alpha" / "launchpad.json").write_text('{"bundle": "3.4.6"}', encoding="utf-8")
     status = tools.machine_status("alpha")
     assert status["reachable"] is True
-    assert status["matches_pinned_version"] is True
+    # vphone-windows records no version, so only the method list tells.
+    assert status["matches_pinned_version"] is (True if platform == "mac" else None)
+    assert status["pinned_version"] == ("3.4.6" if platform == "mac" else "2.20.0")
     assert status["methods"] == {
-        "count": 222,
+        "count": 222 if platform == "mac" else 212,
         "missing_compared_with_pinned": [],
         "new_compared_with_pinned": [],
     }
@@ -25,6 +30,13 @@ def test_machine_status(tools: Tools, library: Path):
     assert "udid" not in status["device"]
 
 
+@on_windows
+def test_windows_screenshot_is_named_when_unsupported(tools: Tools, guest: FakeGuest):
+    del guest.catalog["ui.ocr"], guest.catalog["screen.screenshot"]
+    assert tools.machine_status("alpha")["unsupported_tools"] == ["screen_text (ocr)", "screenshot"]
+
+
+@on_mac
 def test_machine_status_names_unsupported_tools(tools: Tools, guest: FakeGuest):
     del guest.catalog["ui.ocr"], guest.catalog["device.info"]
     status = tools.machine_status("alpha")
@@ -33,6 +45,7 @@ def test_machine_status_names_unsupported_tools(tools: Tools, guest: FakeGuest):
     assert status["methods"]["missing_compared_with_pinned"] == ["device.info", "ui.ocr"]
 
 
+@on_mac
 def test_machine_status_of_an_unreachable_phone(tools: Tools, guest: FakeGuest):
     guest.faults.append("paused")
     status = tools.machine_status("alpha")
@@ -46,6 +59,23 @@ def test_odd_launchpad_file_is_ignored(tools: Tools, library: Path, content: str
     assert tools.machines.bundle_version("alpha") is None
 
 
+@on_windows
+def test_machine_status_of_the_wrong_phone(tools: Tools, guest: FakeGuest):
+    guest.udid = "0000FE01-0000000000000BAD"
+    status = tools.machine_status("alpha")
+    assert (status["reachable"], status["problem"]["code"]) == (False, "wrong_phone")
+    assert "device" not in status
+
+
+@on_windows
+def test_windows_screenshot(tools: Tools):
+    meta, image, kind = tools.screenshot("alpha", False)
+    path = Path(meta["artifact"]["path"])
+    assert (kind, meta["attached"], path.suffix, meta["lossless"]) == ("jpeg", "full", ".jpg", False)
+    assert image == path.read_bytes()
+
+
+@on_mac
 def test_screenshot(tools: Tools):
     meta, preview, kind = tools.screenshot("alpha", False)
     saved = Path(meta["artifact"]["path"]).read_bytes()
@@ -56,6 +86,7 @@ def test_screenshot(tools: Tools):
     assert full == Path(meta["artifact"]["path"]).read_bytes()
 
 
+@on_mac
 def test_screenshot_that_was_not_saved(tools: Tools, guest: FakeGuest):
     guest.faults.append(b'{"ok": true, "result": {}}\n')
     with pytest.raises(PhoneError, match="did not save"):

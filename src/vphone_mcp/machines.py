@@ -12,21 +12,64 @@ from pathlib import Path
 from typing import Any
 
 from .driver import PhoneDriver
+from .emulator import EmulatorCheck, has_record, running_folder
 from .errors import PhoneError
+from .http_driver import VphonedHttpDriver
 from .phone import Phone
 from .socket_driver import VphoneSocketDriver
 
 ENV_ALLOWED = "VPHONE_MCP_ALLOWED_MACHINES"
+ENV_WINDOWS = "VPHONE_MCP_WINDOWS_PHONES"
 ENV_LIBRARY = "VPHONE_MCP_LIBRARY"
 ENV_ARTIFACTS = "VPHONE_MCP_ARTIFACTS"
 
 _NAME = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}")
 
+
+@dataclass(frozen=True)
+class WindowsPhone:
+    """A phone of vphone-windows on this PC. There is no host to set: it is always 127.0.0.1."""
+
+    folder: Path
+    port: int
+
+
 DriverFactory = Callable[[Path], PhoneDriver]
+WindowsDriverFactory = Callable[[WindowsPhone], PhoneDriver]
 
 
 def socket_driver(folder: Path) -> PhoneDriver:
     return VphoneSocketDriver(folder / "vphone.sock")
+
+
+def windows_driver(phone: WindowsPhone) -> PhoneDriver:
+    check = EmulatorCheck(phone.folder, phone.port, running_folder())
+    return VphonedHttpDriver(phone.folder, phone.port, identify=check)
+
+
+def _windows_phones(text: str) -> dict[str, WindowsPhone]:
+    if not text.strip():
+        return {}
+    example = '{"my-phone": {"folder": "C:/path/to/phone", "port": 4456}}'
+    try:
+        value = json.loads(text)
+    except ValueError:
+        value = None
+    if not isinstance(value, dict):
+        raise ValueError(f"{ENV_WINDOWS} must be JSON like {example}")
+    phones = {}
+    for name, row in value.items():
+        if not _NAME.fullmatch(name):
+            raise ValueError(f"{ENV_WINDOWS}: {name!r} is not a machine name. Wildcards are not supported.")
+        if not isinstance(row, dict) or set(row) != {"folder", "port"}:
+            raise ValueError(f"{ENV_WINDOWS}: {name} needs exactly a folder and a port, like {example}")
+        folder, port = row["folder"], row["port"]
+        if not isinstance(folder, str) or not Path(folder).is_absolute():
+            raise ValueError(f"{ENV_WINDOWS}: the folder of {name} must be an absolute path.")
+        if type(port) is not int or not 1 <= port <= 65535:
+            raise ValueError(f"{ENV_WINDOWS}: the port of {name} must be a number from 1 to 65535.")
+        phones[name] = WindowsPhone(Path(folder), port)
+    return phones
 
 
 @dataclass(frozen=True)
@@ -34,6 +77,7 @@ class Config:
     library: Path
     allowed: tuple[str, ...]
     artifacts: Path
+    windows: Mapping[str, WindowsPhone]
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] = os.environ) -> Config:
@@ -49,16 +93,30 @@ class Config:
             if not path.is_absolute():
                 raise ValueError(f"{variable} must be an absolute path.")
             paths.append(path)
-        return cls(paths[0], names, paths[1])
+        windows = _windows_phones(env.get(ENV_WINDOWS, ""))
+        if both := sorted(set(names) & set(windows)):
+            raise ValueError(f"{both[0]} is in both {ENV_ALLOWED} and {ENV_WINDOWS}. Give one another name.")
+        return cls(paths[0], names, paths[1], windows)
 
 
 class Machines:
     def __init__(
-        self, library: Path, allowed: tuple[str, ...], *, driver_factory: DriverFactory = socket_driver
+        self,
+        library: Path,
+        allowed: tuple[str, ...],
+        windows: Mapping[str, WindowsPhone] | None = None,
+        *,
+        driver_factory: DriverFactory = socket_driver,
+        windows_driver_factory: WindowsDriverFactory = windows_driver,
+        windows_running: Path | None = None,
     ) -> None:
         self.library = library
-        self.allowed = allowed
+        self.windows = dict(windows or {})
+        self._mac = allowed
+        self.allowed = (*allowed, *self.windows)
         self._factory = driver_factory
+        self._windows_factory = windows_driver_factory
+        self._windows_running = windows_running or running_folder()
         self._phones: dict[str, Phone] = {}
         self._lock = threading.Lock()
 
@@ -68,8 +126,14 @@ class Machines:
             raise PhoneError(
                 "machine_not_allowed",
                 "This server is not allowed to use that machine.",
-                hint=f"Allowed: {', '.join(self.allowed) or 'none'}. Only the user can change {ENV_ALLOWED}.",
+                hint=f"Allowed: {', '.join(self.allowed) or 'none'}. "
+                f"Only the user can change {ENV_ALLOWED} and {ENV_WINDOWS}.",
             )
+        if name in self.windows:
+            folder = self.windows[name].folder
+            if not (folder / "ecid").is_file():
+                raise PhoneError("machine_not_found", f"The folder set for {name} is not a vphone-windows phone.")
+            return folder
         folder = self.library / name
         if not folder.is_dir():
             raise PhoneError("machine_not_found", f"There is no machine named {name} in the vphone library.")
@@ -81,12 +145,16 @@ class Machines:
         folder = self.folder(name)
         with self._lock:
             if name not in self._phones:
-                self._phones[name] = Phone(name, self._factory(folder))
+                windows = self.windows.get(name)
+                driver = self._windows_factory(windows) if windows else self._factory(folder)
+                self._phones[name] = Phone(name, driver)
             return self._phones[name]
 
     def bundle_version(self, name: str) -> str | None:
-        """The Core Bundle version Launchpad recorded for this machine, if any."""
+        """The Core Bundle version Launchpad recorded for this machine. vphone-windows records none."""
         path = self.folder(name) / "launchpad.json"
+        if name in self.windows:
+            return None
         try:
             if path.is_symlink() or path.stat().st_size > 65536:
                 return None
@@ -96,17 +164,27 @@ class Machines:
         return value if isinstance(value, str) and re.fullmatch(r"[0-9A-Za-z.+-]{1,64}", value) else None
 
     def listing(self) -> dict[str, Any]:
-        rows = []
-        for name in self.allowed:
+        rows: list[dict[str, Any]] = []
+        for name, phone in self.windows.items():
+            row = {"name": name, "runs_on": "vphone-windows"}
+            try:
+                self.folder(name)
+            except PhoneError as error:
+                rows.append(row | {"state": error.code})
+                continue
+            started = has_record(self._windows_running, phone.folder, phone.port)
+            rows.append(row | {"state": "has_start_record" if started else "not_running", "vphone_version": None})
+        for name in self._mac:
             try:
                 folder = self.folder(name)
             except PhoneError as error:
-                rows.append({"name": name, "state": error.code})
+                rows.append({"name": name, "runs_on": "vphone", "state": error.code})
                 continue
             has_socket = os.path.lexists(folder / "vphone.sock")
             rows.append(
                 {
                     "name": name,
+                    "runs_on": "vphone",
                     "state": "has_control_socket" if has_socket else "not_running",
                     "vphone_version": self.bundle_version(name),
                 }
