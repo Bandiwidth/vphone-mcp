@@ -6,6 +6,7 @@ import functools
 import json
 import socket
 import sys
+import tempfile
 from pathlib import Path
 
 import anyio
@@ -31,17 +32,24 @@ READ_TOOLS = {
     "vphone_screen_text",
     "vphone_screenshot",
     "vphone_server_status",
+    "vphone_snapshots_list",
+    "vphone_task_status",
     "vphone_ui_wait",
 }
 CHANGE_TOOLS = {
     "vphone_app_install",
     "vphone_app_launch",
     "vphone_app_terminate",
+    "vphone_creation_cancel",
     "vphone_file_copy",
     "vphone_file_move",
     "vphone_file_upload",
     "vphone_folder_create",
+    "vphone_machine_create",
+    "vphone_machine_start",
+    "vphone_machine_stop",
     "vphone_screen_unlock",
+    "vphone_snapshot_create",
     "vphone_ui_press",
     "vphone_ui_swipe",
     "vphone_ui_tap",
@@ -49,13 +57,19 @@ CHANGE_TOOLS = {
     "vphone_ui_type",
     "vphone_url_open",
 }
-DESTROY_TOOLS = {"vphone_app_uninstall", "vphone_file_delete"}
+DESTROY_TOOLS = {
+    "vphone_app_uninstall",
+    "vphone_file_delete",
+    "vphone_machine_delete",
+    "vphone_snapshot_delete",
+    "vphone_snapshot_revert",
+}
 SECRET_TOOLS = {"vphone_clipboard_read", "vphone_keychain_list", "vphone_keychain_value"}
 
 
 def with_server(args: list[str], check, env: dict[str, str] | None = None) -> None:
     async def run() -> None:
-        with anyio.fail_after(60):
+        with anyio.fail_after(120):
             parameters = StdioServerParameters(command=sys.executable, args=args, env=env)
             async with stdio_client(parameters) as (read, write), ClientSession(read, write) as session:
                 await session.initialize()
@@ -108,6 +122,7 @@ REQUIRED = {
     "file": "note.txt",
     "from_x": 1,
     "from_y": 1,
+    "name": "clean",
     "path": "/var/tmp/a",
     "source": "/var/tmp/a",
     "text": "a",
@@ -132,7 +147,7 @@ def test_everything_but_reading_is_off_by_default(tmp_path: Path):
     assert not (tmp_path / "sessions").exists()
 
 
-async def call_on(session: ClientSession, machine: str, name: str, **arguments):
+async def call_on(session: ClientSession, machine: str, name: str, /, **arguments):
     result = await session.call_tool(f"vphone_{name}", arguments | {"machine": machine})
     assert not result.isError, result.content[0].text
     return json.loads(result.content[0].text)
@@ -154,6 +169,48 @@ def test_an_app_can_be_installed_driven_and_removed(tmp_path: Path):
             assert "com.example.hello" not in json.dumps(await call("apps_list"))
 
     with_server(["-m", "vphone_mcp.fake.demo", "--data", str(tmp_path), "--allow-everything"], check)
+
+
+def test_machines_can_be_made_used_and_deleted(tmp_path: Path):
+    async def check(session: ClientSession) -> None:
+        async def finish(call) -> None:
+            while (view := await call("task_status"))["state"] == "running":
+                await anyio.sleep(0.2)
+            assert view["state"] == "succeeded", view
+
+        async def refused(machine: str, name: str, code: str, /, **arguments) -> None:
+            result = await session.call_tool(f"vphone_{name}", arguments | {"machine": machine})
+            assert result.isError and code in result.content[0].text, result.content[0].text
+
+        mac, windows = "demo-new-phone", "demo-new-windows-phone"
+        for machine, options in (mac, {"ios_version": "26.1"}), (windows, {}):
+            call = functools.partial(call_on, session, machine)
+            await refused(machine, "machine_start", "machine_not_found")
+            await call("machine_create", **options)
+            await finish(call)
+            assert (await call("machine_status"))["problem"]["code"] == "not_running"
+            await call("machine_start")
+            await finish(call)
+            assert (await call("machine_status"))["reachable"]
+            await call("machine_stop")
+            assert (await call("machine_status"))["problem"]["code"] == "not_running"
+
+        call = functools.partial(call_on, session, mac)
+        await call("snapshot_create", name="clean")
+        for name, arguments in ("snapshot_revert", {"name": "clean"}), ("machine_delete", {}):
+            preview = await call(name, **arguments)
+            assert preview["done"] is False
+            done = await call(name, **arguments, confirmation_token=preview["confirmation_token"])
+            assert done["state"] == "succeeded"
+        await refused(mac, "machine_start", "machine_not_found")
+        await refused(windows, "snapshots_list", "not_supported")
+        await refused("private-phone", "machine_delete", "machine_not_allowed")
+
+    if sys.platform != "win32":
+        pytest.skip("the fake vphone-windows needs Windows paths")
+    # Shorter than pytest's own folder, because vphone-windows takes at most 110 characters.
+    with tempfile.TemporaryDirectory(prefix="vpm-", ignore_cleanup_errors=True) as folder:
+        with_server(["-m", "vphone_mcp.fake.demo", "--data", folder, "--allow-everything"], check)
 
 
 @pytest.mark.parametrize(
@@ -180,6 +237,12 @@ def test_real_server_starts_without_a_phone(tmp_path: Path):
         assert (permissions["change"], permissions["destroy"]) == (True, False)
         assert permissions["secrets"] == {"clipboard": True, "keychain-list": False, "keychain-value": False}
         assert status["read_only"] is False
+        assert status["programs"]["vphone_cli"] is None
+        assert status["programs"]["vphone_windows"] == str(tmp_path / "no-such-app")
+        for machine in ("mine", "windows"):
+            result = await session.call_tool("vphone_machine_start", {"machine": machine})
+            text = result.content[0].text
+            assert result.isError and ("tool_not_found" in text or "unsupported_platform" in text)
         for tool, code in ("vphone_screen_unlock", "sent"), ("vphone_keychain_list", "disabled"):
             result = await session.call_tool(tool, {"machine": "mine"})
             assert result.isError and ("disabled" in result.content[0].text) == (code == "disabled")
@@ -201,6 +264,7 @@ def test_real_server_starts_without_a_phone(tmp_path: Path):
             {"windows": {"folder": str(phone), "port": server.getsockname()[1]}}
         ),
         "VPHONE_MCP_LIBRARY": str(tmp_path),
+        "VPHONE_MCP_WINDOWS_APP": str(tmp_path / "no-such-app"),
         "VPHONE_MCP_ALLOWED_MACHINES": "mine",
         "VPHONE_MCP_ALLOW_CHANGES": "on",
         "VPHONE_MCP_ALLOW_SECRETS": "clipboard",

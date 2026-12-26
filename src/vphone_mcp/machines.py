@@ -24,6 +24,8 @@ ENV_WINDOWS = "VPHONE_MCP_WINDOWS_PHONES"
 ENV_LIBRARY = "VPHONE_MCP_LIBRARY"
 ENV_ARTIFACTS = "VPHONE_MCP_ARTIFACTS"
 ENV_INBOX = "VPHONE_MCP_INBOX"
+ENV_VPHONE_CLI = "VPHONE_MCP_VPHONE_CLI"
+ENV_WINDOWS_APP = "VPHONE_MCP_WINDOWS_APP"
 
 _NAME = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}")
 
@@ -74,6 +76,16 @@ def _windows_phones(text: str) -> dict[str, WindowsPhone]:
     return phones
 
 
+def _program(env: Mapping[str, str], variable: str) -> Path | None:
+    value = env.get(variable, "").strip()
+    if not value:
+        return None
+    # A relative path would depend on the folder this server happens to start in.
+    if not (path := Path(value).expanduser()).is_absolute():
+        raise ValueError(f"{variable} must be an absolute path.")
+    return path
+
+
 @dataclass(frozen=True)
 class Config:
     library: Path
@@ -82,6 +94,8 @@ class Config:
     windows: Mapping[str, WindowsPhone]
     inbox: Path
     permissions: Permissions
+    vphone_cli: Path | None = None
+    windows_app: Path | None = None
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] = os.environ) -> Config:
@@ -101,7 +115,10 @@ class Config:
         windows = _windows_phones(env.get(ENV_WINDOWS, ""))
         if both := sorted(set(names) & set(windows)):
             raise ValueError(f"{both[0]} is in both {ENV_ALLOWED} and {ENV_WINDOWS}. Give one another name.")
-        return cls(paths[0], names, paths[1], windows, paths[2], Permissions.from_env(env))
+        cli, app = _program(env, ENV_VPHONE_CLI), _program(env, ENV_WINDOWS_APP)
+        if app is None and env.get("LOCALAPPDATA"):
+            app = Path(env["LOCALAPPDATA"]) / "Programs" / "vphone-windows"
+        return cls(paths[0], names, paths[1], windows, paths[2], Permissions.from_env(env), cli, app)
 
 
 class Machines:
@@ -123,11 +140,11 @@ class Machines:
         self.allowed = (*allowed, *self.windows)
         self._factory = driver_factory
         self._windows_factory = windows_driver_factory
-        self._windows_running = windows_running or running_folder()
+        self.windows_running = windows_running or running_folder()
         self._phones: dict[str, Phone] = {}
         self._lock = threading.Lock()
 
-    def folder(self, name: str) -> Path:
+    def require_allowed(self, name: str) -> None:
         # One answer for every other name, so it does not reveal which machines exist.
         if name not in self.allowed or not _NAME.fullmatch(name):
             raise PhoneError(
@@ -136,6 +153,9 @@ class Machines:
                 hint=f"Allowed: {', '.join(self.allowed) or 'none'}. "
                 f"Only the user can change {ENV_ALLOWED} and {ENV_WINDOWS}.",
             )
+
+    def folder(self, name: str) -> Path:
+        self.require_allowed(name)
         if name in self.windows:
             folder = self.windows[name].folder
             if not (folder / "ecid").is_file():
@@ -156,6 +176,11 @@ class Machines:
                 driver = self._windows_factory(windows) if windows else self._factory(folder)
                 self._phones[name] = Phone(name, driver, self.permissions)
             return self._phones[name]
+
+    def forget(self, name: str) -> None:
+        """Drop what is remembered about a phone, because another one may be in its place now."""
+        with self._lock:
+            self._phones.pop(name, None)
 
     def bundle_version(self, name: str) -> str | None:
         """The Core Bundle version Launchpad recorded for this machine. vphone-windows records none."""
@@ -179,7 +204,7 @@ class Machines:
             except PhoneError as error:
                 rows.append(row | {"state": error.code})
                 continue
-            started = has_record(self._windows_running, phone.folder, phone.port)
+            started = has_record(self.windows_running, phone.folder, phone.port)
             rows.append(row | {"state": "has_start_record" if started else "not_running", "vphone_version": None})
         for name in self._mac:
             try:

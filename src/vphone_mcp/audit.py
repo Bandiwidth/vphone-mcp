@@ -33,12 +33,16 @@ class AuditLog:
         self._write({"event": "refused", **self._head(tool, tier, machine, target), "outcome": code})
 
     @contextmanager
-    def action(self, tool: str, tier: str, machine: str, **target: Any) -> Iterator[None]:
-        """Nothing inside runs unless the attempt could be written down first."""
+    def action(self, tool: str, tier: str, machine: str, **target: Any) -> Iterator[dict[str, str]]:
+        """Nothing inside runs unless the attempt could be written down first.
+
+        The caller may set another `outcome` than done, for something that still goes on.
+        """
+        result: dict[str, str] = {}
         entry = {"id": secrets.token_hex(6), **self._head(tool, tier, machine, target)}
         self._write({"event": "attempt", **entry})
         try:
-            yield
+            yield result
         except BaseException as error:
             outcome = error.code if isinstance(error, PhoneError) else "internal"
             try:
@@ -47,7 +51,7 @@ class AuditLog:
                 log.error("could not write the outcome of audit entry %s", entry["id"])
             raise
         try:
-            self._write({"event": "result", **entry, "outcome": "done"})
+            self._write({"event": "result", **entry, "outcome": result.get("outcome", "done")})
         except PhoneError:
             raise PhoneError(
                 "audit_failed", "The action was carried out, but its outcome could not be written to the audit log."

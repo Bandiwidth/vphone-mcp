@@ -279,7 +279,7 @@ class Control:
     def app_uninstall(self, machine: str, bundle_id: str, token: str | None) -> dict[str, Any]:
         phone = self._phone(machine, DESTROY)
         action = ("app_uninstall", machine, check_bundle_id(bundle_id))
-        expected = self._redeem(token, action, bundle_id=bundle_id)
+        expected = self.redeem(token, action, bundle_id=bundle_id)
         if bundle_id.lower().startswith("com.apple."):
             raise PhoneError("system_app", "This server does not uninstall Apple's own apps.")
         phone.check_action("apps.uninstall", {"bundle_id": bundle_id})
@@ -288,8 +288,8 @@ class Control:
             raise PhoneError("app_not_found", "No app the user installed has this bundle ID.")
         state = pick(app, ("bundle_id", "name", "version", "path"))
         if token is None:
-            return self._preview(action, state, "Uninstalls this app and deletes all of its data on the phone.")
-        self._require_unchanged(expected, state)
+            return self.preview(action, state, "Uninstalls this app and deletes all of its data on the phone.")
+        self.require_unchanged(expected, state)
         with self.audit.action("app_uninstall", "destroy", machine, bundle_id=bundle_id):
             result = phone.act("apps.uninstall", {"bundle_id": bundle_id}, timeout=180)
         return {"machine": machine, "bundle_id": bundle_id, **redact(pick(result, ("uninstalled",)))}
@@ -380,7 +380,7 @@ class Control:
         phone = self._phone(machine, DESTROY)
         target = check_writable_path(path, own_uploads=True)
         action = ("file_delete", machine, target)
-        expected = self._redeem(token, action, path=target)
+        expected = self.redeem(token, action, path=target)
         phone.check_action("files.remove", {"path": target})
         entry = self._stat(phone, target)
         if entry is None:
@@ -391,15 +391,15 @@ class Control:
             raise PhoneError("folder_not_empty", "Only empty folders can be deleted. Delete its files first.")
         state = {"path": target, **pick(entry, ("type", "size", "mtime"))}
         if token is None:
-            return self._preview(action, state, "Deletes this from the phone. It cannot be undone.")
-        self._require_unchanged(expected, state)
+            return self.preview(action, state, "Deletes this from the phone. It cannot be undone.")
+        self.require_unchanged(expected, state)
         with self.audit.action("file_delete", "destroy", machine, path=target):
             result = phone.act("files.remove", {"path": target})
         return {"machine": machine, "path": target, "removed": result.get("removed") is True}
 
     # MARK: Confirmation
 
-    def _redeem(self, token: str | None, action: tuple[str, str, str], **target: Any) -> Any:
+    def redeem(self, token: str | None, action: tuple[str, str, str], **target: Any) -> Any:
         if token is None:
             return None
         try:
@@ -408,7 +408,7 @@ class Control:
             self.audit.refused(action[0], "destroy", action[1], error.code, **target)
             raise
 
-    def _preview(self, action: tuple[str, ...], state: dict[str, Any], effect: str) -> dict[str, Any]:
+    def preview(self, action: tuple[str, ...], state: dict[str, Any], effect: str) -> dict[str, Any]:
         return {
             "done": False,
             "machine": action[1],
@@ -420,7 +420,7 @@ class Control:
         }
 
     @staticmethod
-    def _require_unchanged(expected: Any, state: dict[str, Any]) -> None:
+    def require_unchanged(expected: Any, state: dict[str, Any]) -> None:
         if expected != state:
             raise PhoneError(
                 "target_changed",

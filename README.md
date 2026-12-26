@@ -1,11 +1,11 @@
 # vphone-mcp
 
-An MCP server that lets Cursor look at a virtual iPhone and, if you allow it, use it: its screen, apps, files, logs and crash reports. The phone can run in [vphone](https://github.com/Lakr233/vphone-cli) on a Mac or in [vphone-windows](https://github.com/atomsprout/vphone-windows) on this PC.
+An MCP server that lets Cursor look at a virtual iPhone and, if you allow it, use it: its screen, apps, files, logs and crash reports. It can also start, stop and make phones, and on a Mac take and restore snapshots. The phone can run in [vphone](https://github.com/Lakr233/vphone-cli) on a Mac or in [vphone-windows](https://github.com/atomsprout/vphone-windows) on this PC.
 
-- **Read-only until you change its settings.** Tools that tap, install, change, delete or read secrets are off. Each kind is turned on by itself, and no tool or prompt can turn one on. It cannot start, stop, create or snapshot a phone, or run commands on it.
+- **Read-only until you change its settings.** Tools that start, stop, make, tap, install, change, delete or read secrets are off. Each kind is turned on by itself, and no tool or prompt can turn one on. It cannot run commands on a phone.
 - **Pinned** to vphone 3.4.6 (commit `97ab315`) on a Mac, and to vphone-windows 0.6.0 with its vphoned 2.20.0 (commit `a7a0bf3`). Each phone's own method list decides what works on it.
 - **Local.** It runs over stdio, opens no network port and needs no account.
-- **Not yet proven on a real phone.** So far it has only run against the fake phones in this repository.
+- **Not yet proven on a real phone.** So far it has only run against the fake phones and fake programs in this repository.
 
 ## Try it on this Windows PC with fake phones
 
@@ -32,8 +32,10 @@ To try the tools that change things, turn on `vphone-demo-control` instead. It a
 
 - "Install hello.ipa on demo-phone, open it, tap New note and type a short text."
 - "Uninstall com.example.hello from demo-phone." The agent should show you a preview and ask first.
+- "Make demo-new-windows-phone, start it and take a screenshot."
+- "Make demo-new-phone with iOS 26.1, take a snapshot called clean, then revert to it."
 
-The fake phones forget everything when the server restarts. Files it saves go to `demo-data/`, which git ignores. Delete that folder at any time.
+Nothing is downloaded: small stand-ins take the place of vphone's programs, and a fake phone does not really go back to a snapshot. The fake phones forget everything when the server restarts. Files the server saves go to `demo-data/`, which git ignores. Delete that folder at any time.
 
 ## Tools that read
 
@@ -54,14 +56,25 @@ These are always on.
 | `vphone_crashes_list` | Finds crash reports | Yes | Yes |
 | `vphone_ui_wait` | Waits until something appears on the screen or goes away | Yes | Yes |
 | `vphone_method_search` | Looks up what vphone can do | Yes | Yes |
+| `vphone_task_status` | How the last start, stop, creation, snapshot or deletion of a machine went, or how far it is | Yes | Yes |
+| `vphone_snapshots_list` | The snapshots of a machine | Yes | *Not supported* |
 
 *Yes* means the method is in the list vphone publishes for that version and the tool passes its tests with the fake phone. If a phone lacks a method, the tool says that it is *not supported on this phone*.
 
 ## Tools that are off until you allow them
 
-All of them work the same way on a Mac and with vphone-windows. A tool that is off answers `disabled` and contacts no phone.
+A tool that is off answers `disabled`, contacts no phone and starts no program. The tools for the screen, apps, files and secrets work the same way on a Mac and with vphone-windows.
 
-**Changes**, with `VPHONE_MCP_ALLOW_CHANGES=on`:
+**Whole machines**, with `VPHONE_MCP_ALLOW_CHANGES=on` (see [Start, stop and make phones](#start-stop-and-make-phones)):
+
+| Tool | What it does | Mac | Windows |
+| --- | --- | --- | --- |
+| `vphone_machine_start`, `vphone_machine_stop` | Start a phone or shut it down | Yes | Yes |
+| `vphone_machine_create` | Makes a new phone in the background | Yes, with the iOS version you name | Yes, with the iOS version vphone-windows picks |
+| `vphone_creation_cancel` | Ends a creation that still runs | Yes | Yes |
+| `vphone_snapshot_create` | Saves the state of a stopped machine | Yes | *Not supported* |
+
+**Changes on a phone**, with the same setting:
 
 | Tool | What it does |
 | --- | --- |
@@ -80,6 +93,9 @@ All of them work the same way on a Mac and with vphone-windows. A tool that is o
 | --- | --- |
 | `vphone_file_delete` | Deletes one file or one empty folder |
 | `vphone_app_uninstall` | Uninstalls an app you installed, with all its data. Never one of Apple's |
+| `vphone_snapshot_revert` | Mac only. Puts a stopped machine back to a snapshot. Everything since then is lost |
+| `vphone_snapshot_delete` | Mac only. Deletes one snapshot |
+| `vphone_machine_delete` | Mac only. Deletes a stopped machine with all its data and snapshots |
 
 **Secrets**, each named in `VPHONE_MCP_ALLOW_SECRETS`:
 
@@ -103,7 +119,28 @@ On a Mac they go into the `env ...` part of the SSH command, before the path to 
 
 The first call deletes nothing. It shows what would go and returns a token. Only a second call with that token deletes. A token works once, for five minutes, and only for the same tool, phone and target. If the target changed in between, a new preview is needed.
 
-**The token does not prove that you agreed.** The agent gets it and could use it without asking you. The server tells it to ask. For certainty, keep Cursor's own approval on for `vphone_file_delete` and `vphone_app_uninstall`, and do not let them run automatically.
+**The token does not prove that you agreed.** The agent gets it and could use it without asking you. The server tells it to ask. For certainty, keep Cursor's own approval on for these five tools, and do not let them run automatically.
+
+### Start, stop and make phones
+
+The server uses vphone's own programs for this: `vphone-cli` on a Mac, and the scripts of vphone-windows on Windows. It must run on that computer, as your normal user. If it runs as administrator or root, it refuses.
+
+- **On a Mac**, set `VPHONE_MCP_VPHONE_CLI` to the full path of `vphone-cli`. Without it these tools answer `tool_not_found`.
+- **On Windows**, nothing needs to be set if vphone-windows is in its usual folder.
+
+**Making a phone.** You choose the name first: add it to `VPHONE_MCP_ALLOWED_MACHINES`, or to `VPHONE_MCP_WINDOWS_PHONES` with an empty or new folder and a free port, and restart the server. The agent can only make phones with such a name, and making one never adds a name. An existing machine is never made again or overwritten.
+
+| | Mac | Windows |
+| --- | --- | --- |
+| Free disk space it needs to start | 40 GB. Below 65 GB it warns, because downloads may not fit | 60 GiB, plus up to 14 GB for downloads that are not there yet |
+| Free memory it needs to start | Not checked | 10 GiB, by Windows' own count |
+| Which phones | The `device` and iOS version vphone knows | `iPhone17,3` (usual), `iPhone19,4`, `iPad16,1` |
+
+A creation goes on by itself, one at a time, and `vphone_task_status` shows how far it is. It is built to go on when the server or Cursor restarts. A cancel leaves what was made so far. vphone-windows goes on from there the next time. On a Mac, delete the half-made machine first.
+
+On Windows, this server never uses WSL to make a phone, and it starts a phone on exactly the port in your settings. If that port is taken, it refuses.
+
+A program that needs longer than 45 seconds, such as a slow start, is left to work on. It is never ended for being slow.
 
 ### Inbox folder
 
@@ -115,7 +152,7 @@ Only below `/var/mobile`, `/var/tmp` and `/tmp`, never keychain or keybag files,
 
 ### Audit log
 
-Every action, and every use of a secret, is written to `audit.jsonl` in the sessions folder: one line before it is sent and one with the outcome. If the first line cannot be written, nothing is sent. Refused confirmations are logged too. The log keeps app IDs and file paths. It leaves out typed text and its length, element names, positions, single-letter keys, account names, secret values and everything in a URL after the site. The file grows without limit and is an ordinary file, so any program of yours can change it.
+Every action, and every use of a secret, is written to `audit.jsonl` in the sessions folder: one line before it is sent and one with the outcome. For a creation the outcome is `started`; how it ended is in its folder below `jobs`. If the first line cannot be written, nothing is sent. Refused confirmations are logged too. The log keeps app IDs and file paths. It leaves out typed text and its length, element names, positions, single-letter keys, account names, secret values and everything in a URL after the site. The file grows without limit and is an ordinary file, so any program of yours can change it.
 
 ### When an answer is `outcome_unknown`
 
@@ -123,7 +160,7 @@ The phone did not confirm the action. It may have happened, so the server does n
 
 ## Use it with vphone-windows on this PC
 
-You need a phone made with vphone-windows 0.6.0 that starts, and the `.venv` from above. Start the phone with vphone-windows, as your normal user and not as administrator.
+You need vphone-windows 0.6.0 and the `.venv` from above. Start the phone with vphone-windows or with `vphone_machine_start`, as your normal user and not as administrator. The steps below are for a phone you already have; to make one here, see [Start, stop and make phones](#start-stop-and-make-phones).
 
 1. Find the phone's folder (the one with `Disk.img` and `ecid` in it) and its port. The first phone normally gets 4456. `vphone.cmd -ListRunning` shows both for the phones that run.
 2. Add this to `%USERPROFILE%\.cursor\mcp.json`. Replace the two paths and, if needed, the name and port:
@@ -244,8 +281,10 @@ Add this to `%USERPROFILE%\.cursor\mcp.json`. Replace `MAC_USER` and `MACHINE_NA
 | `VPHONE_MCP_LIBRARY` | vphone's machine folder. Set it if you chose another folder in Launchpad. | `VPHONE_LIBRARY_ROOT`, then `~/.vphone/machines` |
 | `VPHONE_MCP_ARTIFACTS` | Where sessions and the audit log are saved | `~/.vphone-mcp/sessions` |
 | `VPHONE_MCP_INBOX` | The only folder that uploads and installs can use | `~/.vphone-mcp/inbox` |
-| `VPHONE_MCP_ALLOW_CHANGES` | `on` turns on the tools that change the phone | `off` |
-| `VPHONE_MCP_ALLOW_DESTRUCTIVE` | `on` turns on deleting files and uninstalling apps | `off` |
+| `VPHONE_MCP_VPHONE_CLI` | Full path of `vphone-cli` on a Mac, to start, stop, make and snapshot phones | Empty: those tools are not available |
+| `VPHONE_MCP_WINDOWS_APP` | Folder of vphone-windows, if it is not in the usual place | `%LOCALAPPDATA%\Programs\vphone-windows` |
+| `VPHONE_MCP_ALLOW_CHANGES` | `on` turns on the tools that change a phone, and those that start, stop and make one | `off` |
+| `VPHONE_MCP_ALLOW_DESTRUCTIVE` | `on` turns on deleting files, apps, snapshots and machines, and reverting | `off` |
 | `VPHONE_MCP_ALLOW_SECRETS` | Any of `clipboard`, `keychain-list`, `keychain-value`, separated by commas | Empty: none |
 
 A value the server does not understand stops it at the start.
@@ -255,7 +294,9 @@ A value the server does not understand stops it at the start.
 - The model can use only machines in the settings above. No tool changes any setting. An agent that may edit files on your computer could still edit `mcp.json`, so do not approve that.
 - With the default settings, tools can call only 15 vphone methods, all of them reads, plus the screenshot and file download. 22 more belong to the tools that are off. No other method can be called. A test checks each against the lists vphone publishes for both versions.
 - On vphone-windows, only four kinds of request exist in the code: health, method call, file download and file upload.
-- **A tap can do anything the app allows**: buy, send or delete. The preview and confirmation cover only this server's own two deleting tools.
+- vphone's programs are started from a fixed list of arguments, never through a shell and never with administrator rights. Machine names, versions and devices are checked first. On Windows, PowerShell gets `-ExecutionPolicy Bypass` for that one call, as vphone-windows' own `vphone.cmd` does; no setting of Windows is changed.
+- `vphone-cli` and the vphone-windows scripts are used from the folder in the settings as they are. The server does not check their contents.
+- **A tap can do anything the app allows**: buy, send or delete. The preview and confirmation cover only this server's own five deleting tools.
 - **Secret values are kept from the model by this server only.** They are saved in the session folder as plain text. An agent that may read files on your computer can open them.
 - Likely secrets in text are replaced with `[REDACTED]`. This is best effort: it knows common formats and telling names, not every secret.
 - **Screenshots are not filtered.** Anything visible on the phone's screen reaches the model.
@@ -271,9 +312,19 @@ A value the server does not understand stops it at the start.
     artifacts.jsonl                    time, source, size and SHA-256 of every saved file; no size or hash for secrets
     <machine>/screenshots|files|logs|secrets/
 <sessions>/audit.jsonl                 every action, over all sessions
+<sessions>/jobs/<time>-<id>/           one folder for each program started: job.json and its output
 ```
 
 ## Not proven yet
+
+For starting, stopping, making, snapshots and deleting, on both kinds of computer:
+
+- Anything with the real programs. The arguments, exit codes and progress lines follow the source code of vphone 3.4.6 and vphone-windows 0.6.0, but only stand-ins have been started.
+- Whether a creation really goes on when Cursor or the SSH connection ends.
+- On Windows, whether this server may start the phone and then sees it as its own user's process.
+- On a Mac, whether making a phone works over SSH with nobody signed in at its screen. Its last step opens a window, and macOS can ask for access to removable volumes. Allow that once at the screen.
+- On a Mac, whether a cancel ends every process of a creation. The server interrupts them, then asks vphone to stop the machine. A template that was being built could be left behind.
+- On a Mac, whether progress appears at once or in larger pieces.
 
 For the tools that change things, on both kinds of phone:
 
@@ -304,7 +355,11 @@ On a Mac:
 .\.venv\Scripts\ruff.exe check .
 ```
 
-Tools never open a connection themselves. They use `Phone` (`phone.py`), which uses a driver (`driver.py`). `socket_driver.py` reaches vphone on a Mac. `http_driver.py` reaches vphone-windows, and `emulator.py` checks which process answers there. Another way to reach a phone is another class like these.
+Tools never open a connection themselves. They use `Phone` (`phone.py`), which uses a driver (`driver.py`). `socket_driver.py` reaches vphone on a Mac. `http_driver.py` reaches vphone-windows, and `emulator.py` checks which process answers there.
+
+Whole machines are handled apart from that: `lifecycle.py` holds the tools, `backends.py` builds the command lines for each kind of computer, `jobs.py` follows the programs, and `system.py` starts them. `fake/programs.py` stands in for the real ones and refuses any argument they do not have.
+
+Another way to reach a phone is another class like these.
 
 To move to a newer vphone, replace `src/vphone_mcp/data/methods-<version>.tsv` with `VPhoneDaemon/Tests/methods-catalog.tsv` from that version's source, change the version and commit in `__init__.py`, and run the tests. For vphone-windows, take the file from the vphoned version that release ships.
 
