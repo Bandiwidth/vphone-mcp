@@ -131,7 +131,7 @@ Add this to `%USERPROFILE%\.cursor\mcp.json`. Replace `MAC_USER` and `MACHINE_NA
 - Only 12 read-only vphone methods can be called. A test checks each against vphone's published list.
 - Likely secrets in text are replaced with `[REDACTED]`. This is best effort: it knows common formats and telling names, not every secret.
 - **Screenshots are not filtered.** Anything visible on the phone's screen reaches the model.
-- Files in the session folder are raw and can hold secrets. On the Mac only your user can read them. On Windows they get the folder's normal permissions.
+- Files in the session folder are raw and can hold secrets. On the Mac only your user can read them. On Windows that depends on the Python version, so do not rely on it.
 - Keychain and keybag paths are refused by name. A symbolic link on the phone could still lead there, because vphone offers no way to check a file's real path.
 - Text from the phone can contain instructions aimed at the model. The server tells the model to treat it as data, which lowers that risk but does not remove it.
 
