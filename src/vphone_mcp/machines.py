@@ -15,6 +15,7 @@ from .driver import PhoneDriver
 from .emulator import EmulatorCheck, has_record, running_folder
 from .errors import PhoneError
 from .http_driver import VphonedHttpDriver
+from .permissions import Permissions
 from .phone import Phone
 from .socket_driver import VphoneSocketDriver
 
@@ -22,6 +23,7 @@ ENV_ALLOWED = "VPHONE_MCP_ALLOWED_MACHINES"
 ENV_WINDOWS = "VPHONE_MCP_WINDOWS_PHONES"
 ENV_LIBRARY = "VPHONE_MCP_LIBRARY"
 ENV_ARTIFACTS = "VPHONE_MCP_ARTIFACTS"
+ENV_INBOX = "VPHONE_MCP_INBOX"
 
 _NAME = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}")
 
@@ -78,17 +80,20 @@ class Config:
     allowed: tuple[str, ...]
     artifacts: Path
     windows: Mapping[str, WindowsPhone]
+    inbox: Path
+    permissions: Permissions
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] = os.environ) -> Config:
         library = env.get(ENV_LIBRARY) or env.get("VPHONE_LIBRARY_ROOT") or "~/.vphone/machines"
         artifacts = env.get(ENV_ARTIFACTS) or "~/.vphone-mcp/sessions"
+        inbox = env.get(ENV_INBOX) or "~/.vphone-mcp/inbox"
         names = tuple(dict.fromkeys(n.strip() for n in env.get(ENV_ALLOWED, "").split(",") if n.strip()))
         for name in names:
             if not _NAME.fullmatch(name):
                 raise ValueError(f"{ENV_ALLOWED}: {name!r} is not a machine name. Wildcards are not supported.")
         paths = []
-        for variable, value in ((ENV_LIBRARY, library), (ENV_ARTIFACTS, artifacts)):
+        for variable, value in ((ENV_LIBRARY, library), (ENV_ARTIFACTS, artifacts), (ENV_INBOX, inbox)):
             path = Path(value).expanduser()
             if not path.is_absolute():
                 raise ValueError(f"{variable} must be an absolute path.")
@@ -96,7 +101,7 @@ class Config:
         windows = _windows_phones(env.get(ENV_WINDOWS, ""))
         if both := sorted(set(names) & set(windows)):
             raise ValueError(f"{both[0]} is in both {ENV_ALLOWED} and {ENV_WINDOWS}. Give one another name.")
-        return cls(paths[0], names, paths[1], windows)
+        return cls(paths[0], names, paths[1], windows, paths[2], Permissions.from_env(env))
 
 
 class Machines:
@@ -106,12 +111,14 @@ class Machines:
         allowed: tuple[str, ...],
         windows: Mapping[str, WindowsPhone] | None = None,
         *,
+        permissions: Permissions | None = None,
         driver_factory: DriverFactory = socket_driver,
         windows_driver_factory: WindowsDriverFactory = windows_driver,
         windows_running: Path | None = None,
     ) -> None:
         self.library = library
         self.windows = dict(windows or {})
+        self.permissions = permissions or Permissions()
         self._mac = allowed
         self.allowed = (*allowed, *self.windows)
         self._factory = driver_factory
@@ -147,7 +154,7 @@ class Machines:
             if name not in self._phones:
                 windows = self.windows.get(name)
                 driver = self._windows_factory(windows) if windows else self._factory(folder)
-                self._phones[name] = Phone(name, driver)
+                self._phones[name] = Phone(name, driver, self.permissions)
             return self._phones[name]
 
     def bundle_version(self, name: str) -> str | None:

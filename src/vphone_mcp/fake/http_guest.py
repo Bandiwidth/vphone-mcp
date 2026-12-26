@@ -199,6 +199,11 @@ class FakeHttpGuest(FakeGuest):
             if path not in self.files:
                 return request, *error(404, "File could not be opened")
             return request, 200, "application/octet-stream", self.files[path]
+        if verb == "PUT" and url.path == "/v1/files/content":
+            path = parse_qs(url.query)["path"][0]
+            self.files[path] = body
+            reply = json.dumps({"result": {"path": path, "size": len(body)}}).encode()
+            return note({"t": "push", "path": path}), 200, "application/json", reply
         if verb == "POST" and url.path == "/v1/rpc":
             if not str(headers.get("Content-Type")).startswith("application/json"):
                 return note({"t": "refused"}), *error(415, "POST requires Content-Type: application/json")

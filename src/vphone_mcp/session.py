@@ -19,7 +19,7 @@ from . import PINNED_VPHONE_VERSION, PINNED_WINDOWS_VPHONED_VERSION, __version__
 from .errors import PhoneError
 
 FORMAT = "vphone-mcp-session/1"
-KINDS = frozenset({"screenshots", "files", "logs"})
+KINDS = frozenset({"screenshots", "files", "logs", "secrets"})
 
 
 def _now() -> str:
@@ -56,8 +56,11 @@ class Session:
             raise PhoneError("internal", "Refused to write outside this session's folder.")
         return path.resolve()
 
-    def record(self, path: Path, *, machine: str, tool: str, source: str) -> dict[str, Any]:
-        """Lock the file down, index it, and return the reference tools hand to the model."""
+    def record(self, path: Path, *, machine: str, tool: str, source: str, secret: bool = False) -> dict[str, Any]:
+        """Lock the file down, index it, and return the reference tools hand to the model.
+
+        A secret gets no hash and no size: both help to guess a short one.
+        """
         path.chmod(0o600)
         digest = hashlib.sha256()
         with path.open("rb") as stream:
@@ -69,12 +72,12 @@ class Session:
             "tool": tool,
             "source": source,
             "file": path.relative_to(self.folder.resolve()).as_posix(),
-            "size": path.stat().st_size,
-            "sha256": digest.hexdigest(),
         }
+        if not secret:
+            entry |= {"size": path.stat().st_size, "sha256": digest.hexdigest()}
         with self._lock:
             self._append("artifacts.jsonl", entry)
-        return {"path": str(path), "size": entry["size"], "sha256": entry["sha256"]}
+        return {"path": str(path), **{k: entry[k] for k in ("size", "sha256") if k in entry}}
 
     def _start(self) -> None:
         if self.folder.exists():

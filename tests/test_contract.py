@@ -8,9 +8,10 @@ from importlib.resources import files
 import pytest
 
 from vphone_mcp import PINNED_VPHONE_VERSION, PINNED_WINDOWS_VPHONED_VERSION, catalog
-from vphone_mcp.fake.guest import FakeGuest
+from vphone_mcp.fake.guest import FakeGuest, make_ipa
 from vphone_mcp.fake.http_guest import FakeHttpGuest
 from vphone_mcp.http_driver import VphonedHttpDriver
+from vphone_mcp.permissions import ACTION_METHODS, CHANGE, DESTROY, SECRETS, Permissions
 from vphone_mcp.phone import READ_ONLY_METHODS
 from vphone_mcp.socket_driver import VphoneSocketDriver
 from vphone_mcp.tools import TOOL_METHODS
@@ -71,10 +72,31 @@ def test_methods_the_drivers_use_themselves_are_read_only():
 
 
 def test_every_allowed_method_is_used_and_declared():
-    assert {name for _, name, _, _ in USES} == READ_ONLY_METHODS
+    assert {name for _, name, _, _ in USES} == READ_ONLY_METHODS | set(ACTION_METHODS)
+    assert not READ_ONLY_METHODS & set(ACTION_METHODS)
 
 
-def test_tools_send_only_declared_params(tools, guest: FakeGuest):
+@pytest.mark.parametrize("version", VERSIONS)
+@pytest.mark.parametrize(("name", "permission"), ACTION_METHODS.items())
+def test_every_action_has_the_right_permission(version: str, name: str, permission: str):
+    method = catalog.pinned(version)[name]
+    assert method.is_mutating == (permission in (CHANGE, DESTROY))
+    # vphone itself asks for force on uninstall. A change that asks for it must not pass as an ordinary one.
+    assert method.force == ("always" if name == "apps.uninstall" else "never")
+
+
+def test_no_method_of_a_forbidden_kind_is_used():
+    used = READ_ONLY_METHODS | set(ACTION_METHODS)
+    kinds = ("processes.", "script.", "system.", "apfs.", "services.", "developer_mode.", "bootstrap.", "settings.")
+    assert [name for name in used if name.startswith(kinds)] == []
+
+
+@pytest.fixture
+def permissions() -> Permissions:
+    return Permissions(True, True, frozenset(SECRETS))
+
+
+def test_tools_send_only_declared_params(tools, control, guest: FakeGuest):
     """Runs every tool, so a param missing from TOOL_METHODS cannot hide."""
     path = next(p for p in guest.files if p.endswith("welcome.txt"))
     tools.machine_status("alpha")
@@ -90,14 +112,41 @@ def test_tools_send_only_declared_params(tools, guest: FakeGuest):
     tools.logs_capture("alpha", 1, "DemoNotes", "all", 5, "s", "c", "x")
     tools.crashes_list("alpha", "x", 1, "c0")
     tools.method_search("", "alpha", 5)
+    for gone in (True, False):
+        tools.ui_wait("alpha", "New note", None, "control", "exact", gone, 0)
+    control.ui_tap("alpha", "New note", None, "control", "exact", None)
+    for gesture in ("tap", "double_tap", "long_press"):
+        control.ui_tap_point("alpha", 1, 1, gesture, 1)
+    control.ui_swipe("alpha", 1, 1, 2, 2, 1)
+    control.ui_type("alpha", "a", "keys")
+    control.ui_type("alpha", "a", "paste")
+    control.ui_press("alpha", "home", None)
+    control.ui_press("alpha", None, "tab")
+    control.screen_unlock("alpha")
+    control.app_install("alpha", "hello.ipa", False)
+    control.app_launch("alpha", "com.example.hello")
+    control.app_terminate("alpha", "com.example.hello")
+    control.url_open("alpha", "https://example.com", "com.example.hello")
+    token = control.app_uninstall("alpha", "com.example.hello", None)["confirmation_token"]
+    control.app_uninstall("alpha", "com.example.hello", token)
+    control.folder_create("alpha", "/var/tmp/new")
+    control.file_upload("alpha", "note.txt", "/var/tmp/new/a")
+    control.file_copy("alpha", "/var/tmp/new/a", "/var/tmp/new/b")
+    control.file_move("alpha", "/var/tmp/new/b", "/var/tmp/new/c")
+    token = control.file_delete("alpha", "/var/tmp/new/c", None)["confirmation_token"]
+    control.file_delete("alpha", "/var/tmp/new/c", token)
+    control.clipboard_read("alpha")
+    control.keychain_list("alpha", "genp", 0, 5)
+    control.keychain_value("alpha", "genp", "demo@example.com", "DemoNotes", None, None)
 
     declared: dict[str, set[str]] = {}
     for _, name, params, _ in USES:
         declared.setdefault(name, set()).update(params)
     sent = [r for r in guest.requests if r["t"] == "rpc"]
-    assert {r["method"] for r in sent} == READ_ONLY_METHODS
+    assert {r["method"] for r in sent} == READ_ONLY_METHODS | set(ACTION_METHODS)
     for request in sent:
-        assert set(request["params"]) <= declared[request["method"]], request["method"]
+        extra = {"force"} if request["method"] == "apps.uninstall" else set()
+        assert set(request["params"]) <= declared[request["method"]] | extra, request["method"]
 
 
 @pytest.mark.parametrize("guest", [FakeGuest(), FakeHttpGuest()], ids=VERSIONS)
@@ -108,8 +157,27 @@ def test_fake_answers_have_the_published_fields(guest: FakeGuest):
         "files.list": {"path": "/private/var"},
         "files.find": {"root": "/private/var", "pattern": "a"},
         "files.read": {"path": next(iter(guest.files)), "limit": 1},
+        "files.copy": {"from": next(iter(guest.files)), "to": "/a"},
+        "files.rename": {"from": "/a", "to": "/b"},
+        "files.remove": {"path": "/b"},
+        "files.mkdir": {"path": "/c"},
+        "apps.install": {"path": "/hello.ipa"},
+        "apps.launch": {"bundle_id": "com.example.demonotes"},
+        "apps.terminate": {"bundle_id": "com.example.demonotes"},
+        "apps.open_url": {"url": "https://example.com"},
+        "apps.uninstall": {"bundle_id": "com.example.hello", "force": True},
+        "input.button": {"name": "home"},
+        "input.key": {"name": "tab"},
+        "input.type": {"text": "a"},
+        "input.paste": {"text": "a"},
+        "input.swipe": {"from": [1, 1], "to": [2, 2]},
+        "keychain.get": {"account": "demo@example.com"},
     }
-    for name in READ_ONLY_METHODS | extra:
+    params |= {name: {"text": "New note"} for name in ("ui.wait", "ui.wait_gone", "ui.tap_element")}
+    params |= {name: {"x": 1, "y": 1} for name in ("input.tap", "input.double_tap", "input.long_press")}
+    guest.files["/hello.ipa"] = make_ipa()
+    order = [*sorted(READ_ONLY_METHODS | extra), "files.copy", *(n for n in ACTION_METHODS if n != "files.copy")]
+    for name in order:
         method = catalog.pinned(guest.version)[name]
         reply = guest.call(name, params.get(name, {}))
         unknown = [key for key in reply if method.result(key) is None]

@@ -23,6 +23,7 @@ from . import (
 from .errors import PhoneError
 from .guest_path import check_guest_path
 from .machines import ENV_ALLOWED, ENV_WINDOWS, Machines
+from .permissions import ACTION_METHODS, Permissions
 from .phone import READ_ONLY_METHODS, Phone
 from .redact import MARK, redact, redact_text
 from .session import Session
@@ -31,6 +32,8 @@ MAX_REPLY_CHARS = 60_000
 MAX_READ_BYTES = 16 << 20
 MAX_PULL_BYTES = 512 << 20
 MAX_IMAGE_BYTES = 5 << 20
+
+_SELECTOR = ("text", "identifier", "role", "match")
 
 # The vphoned methods behind each tool, with the params it sends and the result fields it relies on.
 # The contract test checks all of this against the pinned catalog.
@@ -83,19 +86,73 @@ TOOL_METHODS: dict[str, dict[str, tuple[tuple[str, ...], tuple[str, ...]]]] = {
         "logs.crashes": (("bundle_id", "limit", "cursor"), ("crashes", "total", "truncated", "next_cursor")),
     },
     "method_search": {"methods.list": ((), ("methods",))},
+    "ui_wait": {
+        "ui.wait": (_SELECTOR + ("timeout_ms",), ("found", "element", "waited_ms")),
+        "ui.wait_gone": (_SELECTOR + ("timeout_ms",), ("disappeared", "waited_ms")),
+    },
+    "ui_tap": {
+        "ui.wait": (_SELECTOR + ("index", "timeout_ms"), ("found", "element")),
+        "ui.tap_element": (_SELECTOR + ("index",), ("element", "tapped")),
+    },
+    "ui_tap_point": {
+        "device.screen": ((), ("width", "height")),
+        "input.tap": (("x", "y"), ()),
+        "input.double_tap": (("x", "y"), ()),
+        "input.long_press": (("x", "y", "seconds"), ()),
+    },
+    "ui_swipe": {
+        "device.screen": ((), ("width", "height")),
+        "input.swipe": (("from", "to", "seconds"), ()),
+    },
+    "ui_type": {"input.type": (("text",), ()), "input.paste": (("text",), ())},
+    "ui_press": {"input.button": (("name",), ()), "input.key": (("name",), ())},
+    "screen_unlock": {
+        "screen.unlock": (("timeout_ms",), ("locked", "screen_off", "was_locked", "was_screen_off")),
+    },
+    "app_install": {
+        "apps.list": (("filter", "limit", "cursor"), ("apps", "truncated", "next_cursor")),
+        "apps.install": (("path",), ("bundle_id", "upgraded", "registration", "method", "msg")),
+    },
+    "app_launch": {"apps.launch": (("bundle_id",), ("pid", "frontmost_verified", "warning"))},
+    "app_terminate": {"apps.terminate": (("bundle_id",), ("already_stopped", "pids"))},
+    "url_open": {"apps.open_url": (("url", "bundle_id"), ("bundle_id", "msg"))},
+    "file_upload": {"files.list": (("path", "limit", "cursor"), ("entries", "truncated", "next_cursor"))},
+    "folder_create": {
+        "files.list": (("path", "limit", "cursor"), ("entries", "truncated", "next_cursor")),
+        "files.mkdir": (("path",), ()),
+    },
+    "file_move": {
+        "files.list": (("path", "limit", "cursor"), ("entries", "truncated", "next_cursor")),
+        "files.rename": (("from", "to"), ()),
+    },
+    "file_copy": {
+        "files.list": (("path", "limit", "cursor"), ("entries", "truncated", "next_cursor")),
+        "files.copy": (("from", "to"), ()),
+    },
+    "file_delete": {
+        "files.list": (("path", "limit", "cursor"), ("entries", "truncated", "next_cursor")),
+        "files.remove": (("path",), ("removed",)),
+    },
+    "app_uninstall": {
+        "apps.list": (("filter", "limit", "cursor"), ("apps", "truncated", "next_cursor")),
+        "apps.uninstall": (("bundle_id",), ("uninstalled",)),
+    },
+    "clipboard_read": {"clipboard.get": ((), ("text", "has_text", "has_image", "types", "items"))},
+    "keychain_list": {"keychain.list": (("class",), ("items",))},
+    "keychain_value": {"keychain.get": (("class", "account", "service", "server", "group"), ("value",))},
 }
 
 
-def _pick(source: dict[str, Any], names: tuple[str, ...]) -> dict[str, Any]:
+def pick(source: dict[str, Any], names: tuple[str, ...]) -> dict[str, Any]:
     return {name: source[name] for name in names if name in source}
 
 
-def _rows(result: dict[str, Any], key: str) -> list[Any]:
+def page_rows(result: dict[str, Any], key: str) -> list[Any]:
     rows = result.get(key)
     return rows if isinstance(rows, list) else []
 
 
-def _fit(rows: list[Any], budget: int = MAX_REPLY_CHARS) -> list[Any]:
+def fit(rows: list[Any], budget: int = MAX_REPLY_CHARS) -> list[Any]:
     kept, used = [], 0
     for row in rows:
         used += len(json.dumps(row, ensure_ascii=False))
@@ -103,6 +160,23 @@ def _fit(rows: list[Any], budget: int = MAX_REPLY_CHARS) -> list[Any]:
             break
         kept.append(row)
     return kept
+
+
+def clean_element(row: Any) -> Any:
+    if not isinstance(row, dict):
+        return redact(row)
+    clean = redact({k: v for k, v in row.items() if v not in (None, "")})
+    labels = " ".join(str(row.get(k, "")) for k in ("role", "label", "identifier", "placeholder")).casefold()
+    if "value" in clean and any(word in labels for word in ("secure", "password", "passcode")):
+        clean["value"] = MARK
+    return clean
+
+
+def selector(text: str | None, identifier: str | None, role: str, match: str) -> dict[str, Any]:
+    if bool(text and text.strip()) == bool(identifier and identifier.strip()) or not role.strip():
+        raise PhoneError("invalid_selector", "Give either text or an identifier, not both, and a role.")
+    name = {"identifier": identifier} if identifier else {"text": text}
+    return name | {"role": role, "match": match}
 
 
 def _image_type(data: bytes) -> str | None:
@@ -138,7 +212,7 @@ class Tools:
         library = self.machines.library
         return {
             "server_version": __version__,
-            "read_only": True,
+            "read_only": self.machines.permissions == Permissions(),
             "pinned_vphone": {"version": PINNED_VPHONE_VERSION, "commit": PINNED_VPHONE_COMMIT},
             "pinned_vphone_windows": {
                 "version": PINNED_WINDOWS_VERSION,
@@ -189,7 +263,7 @@ class Tools:
         except PhoneError as error:
             status["device"] = {"problem": error.to_dict()}
         else:
-            status["device"] = redact(_pick(info, TOOL_METHODS["machine_status"]["device.info"][1]))
+            status["device"] = redact(pick(info, TOOL_METHODS["machine_status"]["device.info"][1]))
         return status
 
     def method_search(self, query: str, machine: str | None, limit: int) -> dict[str, Any]:
@@ -205,7 +279,7 @@ class Tools:
                     "description": row.get("description"),
                     "force": row.get("force"),
                     "params": [
-                        _pick(p, ("name", "type", "required")) for p in _rows(row, "params") if isinstance(p, dict)
+                        pick(p, ("name", "type", "required")) for p in page_rows(row, "params") if isinstance(p, dict)
                     ],
                 }
                 for name, row in live.items()
@@ -225,10 +299,12 @@ class Tools:
         for row in rows:
             entry = pinned.get(row["name"])
             row["changes_state"] = entry.is_mutating if entry else None
-            row["used_by_this_server"] = row["name"] in READ_ONLY_METHODS
+            row["used_by_this_server"] = row["name"] in READ_ONLY_METHODS or self.machines.permissions.allows(
+                ACTION_METHODS.get(row["name"], "none")
+            )
         found = [r for r in rows if all(w in f"{r['name']} {r['description'] or ''}".casefold() for w in words)]
         found.sort(key=lambda r: r["name"])
-        return {"source": source, "total": len(found), "methods": _fit(redact(found[:limit]))}
+        return {"source": source, "total": len(found), "methods": fit(redact(found[:limit]))}
 
     # MARK: Screen
 
@@ -262,7 +338,7 @@ class Tools:
         phone = self.machines.phone(machine)
         if mode == "ocr":
             result = phone.call("ui.ocr", timeout=60)
-            rows, extra = _rows(result, "blocks"), _pick(result, ("count", "engine"))
+            rows, extra = page_rows(result, "blocks"), pick(result, ("count", "engine"))
         else:
             result = phone.call(
                 "ui.tree",
@@ -273,9 +349,9 @@ class Tools:
                 },
                 timeout=60,
             )
-            rows, extra = _rows(result, "elements"), _pick(result, ("count", "truncated", "foreground_after"))
-        clean = [self._element(row) for row in rows]
-        kept = _fit(clean)
+            rows, extra = page_rows(result, "elements"), pick(result, ("count", "truncated", "foreground_after"))
+        clean = [clean_element(row) for row in rows]
+        kept = fit(clean)
         return {
             "machine": machine,
             "mode": mode,
@@ -284,15 +360,33 @@ class Tools:
             "omitted_from_reply": len(clean) - len(kept),
         }
 
-    @staticmethod
-    def _element(row: Any) -> Any:
-        if not isinstance(row, dict):
-            return redact(row)
-        clean = redact({k: v for k, v in row.items() if v not in (None, "")})
-        labels = " ".join(str(row.get(k, "")) for k in ("role", "label", "identifier", "placeholder")).casefold()
-        if "value" in clean and any(word in labels for word in ("secure", "password", "passcode")):
-            clean["value"] = MARK
-        return clean
+    def ui_wait(
+        self,
+        machine: str,
+        text: str | None,
+        identifier: str | None,
+        role: str,
+        match: str,
+        gone: bool,
+        seconds: float,
+    ) -> dict[str, Any]:
+        phone = self.machines.phone(machine)
+        params = selector(text, identifier, role, match) | {"timeout_ms": round(seconds * 1000)}
+        method = "ui.wait_gone" if gone else "ui.wait"
+        try:
+            result = phone.call(method, params, timeout=seconds + 60)
+        except PhoneError as error:
+            if error.code not in ("phone_not_found", "phone_timeout"):
+                raise
+            result = {}
+        reply = {
+            "machine": machine,
+            "waited_for": "gone" if gone else "shown",
+            "happened": result.get("disappeared" if gone else "found") is True,
+        }
+        if not gone and isinstance(result.get("element"), dict) and result["element"]:
+            reply["element"] = clean_element(result["element"])
+        return reply | pick(result, ("waited_ms",))
 
     # MARK: Apps
 
@@ -301,7 +395,7 @@ class Tools:
             "apps.list", {"filter": filter, "limit": limit, "cursor": cursor}, timeout=60
         )
         fields = ("bundle_id", "name", "version", "type", "state", "pid", "path")
-        apps = [_pick(app, fields) for app in _rows(result, "apps") if isinstance(app, dict)]
+        apps = [pick(app, fields) for app in page_rows(result, "apps") if isinstance(app, dict)]
         return self._page(machine, result, apps=apps)
 
     def app_info(self, machine: str, bundle_id: str) -> dict[str, Any]:
@@ -317,7 +411,7 @@ class Tools:
         clean = check_guest_path(path)
         result = phone.call("files.list", {"path": clean, "limit": limit, "cursor": cursor}, timeout=60)
         fields = ("name", "path", "type", "size", "perm", "mtime", "resolved_path")
-        entries = [_pick(e, fields) for e in _rows(result, "entries") if isinstance(e, dict)]
+        entries = [pick(e, fields) for e in page_rows(result, "entries") if isinstance(e, dict)]
         return self._page(machine, result, path=clean, entries=entries)
 
     def files_find(self, machine: str, root: str, pattern: str, limit: int, cursor: str | None) -> dict[str, Any]:
@@ -326,7 +420,7 @@ class Tools:
         result = phone.call(
             "files.find", {"root": clean, "pattern": pattern, "limit": limit, "cursor": cursor}, timeout=120
         )
-        return self._page(machine, result, root=clean, matches=_rows(result, "matches"))
+        return self._page(machine, result, root=clean, matches=page_rows(result, "matches"))
 
     def file_pull(self, machine: str, path: str) -> dict[str, Any]:
         phone = self.machines.phone(machine)
@@ -438,7 +532,7 @@ class Tools:
             "message_contains": message_contains,
         }
         result = self.machines.phone(machine).call("logs.syslog", params, timeout=seconds + 30)
-        entries = _rows(result, "entries")
+        entries = page_rows(result, "entries")
         path = self.session.new_file(machine, "logs", "syslog.jsonl")
         with path.open("w", encoding="utf-8", newline="\n") as stream:
             path.chmod(0o600)
@@ -446,10 +540,10 @@ class Tools:
                 stream.write(json.dumps(entry, ensure_ascii=False) + "\n")
         artifact = self.session.record(path, machine=machine, tool="logs_capture", source="logs.syslog")
         clean = redact(entries)
-        kept = _fit(clean)
+        kept = fit(clean)
         return {
             "machine": machine,
-            **redact(_pick(result, ("seconds", "source", "truncated"))),
+            **redact(pick(result, ("seconds", "source", "truncated"))),
             "count": len(entries),
             "entries": kept,
             "omitted_from_reply": len(clean) - len(kept),
@@ -460,9 +554,9 @@ class Tools:
         result = self.machines.phone(machine).call(
             "logs.crashes", {"bundle_id": bundle_id, "limit": limit, "cursor": cursor}, timeout=60
         )
-        return self._page(machine, result, crashes=_rows(result, "crashes"))
+        return self._page(machine, result, crashes=page_rows(result, "crashes"))
 
     @staticmethod
     def _page(machine: str, result: dict[str, Any], **rows: Any) -> dict[str, Any]:
         # The cursor is opaque and must come back unchanged, so it is not redacted.
-        return {"machine": machine, **redact(rows), **_pick(result, ("total", "truncated", "next_cursor"))}
+        return {"machine": machine, **redact(rows), **pick(result, ("total", "truncated", "next_cursor"))}

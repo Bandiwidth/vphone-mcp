@@ -492,7 +492,8 @@ def test_other_methods_never_leave_this_server(make_phone, guest: FakeHttpGuest,
 @pytest.mark.parametrize(
     ("verb", "target"),
     [
-        ("PUT", "/v1/files/content?path=/x"),
+        ("PUT", "/v1/files/other?path=/x"),
+        ("DELETE", "/v1/files/content?path=/x"),
         ("DELETE", "/v1/keychain"),
         ("POST", "/v1/apps/install"),
         ("GET", "/v1/shell"),

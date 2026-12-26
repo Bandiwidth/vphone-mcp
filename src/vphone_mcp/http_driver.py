@@ -18,7 +18,7 @@ import time
 from collections.abc import Callable, Hashable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 from urllib.parse import quote
 
 from . import PINNED_WINDOWS_VPHONED_VERSION
@@ -32,7 +32,9 @@ MAX_REPLY_BYTES = 16 << 20
 MAX_FILE_BYTES = 512 << 20
 _MAX_HEAD_BYTES = 64 << 10
 _MAX_BRIDGE_LINE = 256
-_ROUTES = frozenset({("GET", "/v1/health"), ("POST", "/v1/rpc"), ("GET", "/v1/files/content")})
+_ROUTES = frozenset(
+    {("GET", "/v1/health"), ("POST", "/v1/rpc"), ("GET", "/v1/files/content"), ("PUT", "/v1/files/content")}
+)
 _ECID = re.compile(r"(?:0[xX])?([0-9a-fA-F]{1,16})")
 _UDID = re.compile(r"[0-9a-fA-F]{8}-([0-9a-fA-F]{1,16})")
 
@@ -165,6 +167,22 @@ class VphonedHttpDriver:
                 partial.unlink(missing_ok=True)
         return length
 
+    def push(self, source: Path, guest_path: str) -> int:
+        target = f"/v1/files/content?path={quote(guest_path, safe='')}&mode=644"
+        with _reading():
+            stream = source.open("rb")
+            size = source.stat().st_size
+        with stream, _deadline(1800) as deadline, self._open(deadline) as connection:
+            status, length, reader = self._exchange(connection, "PUT", target, (stream, size), deadline)
+            raw = self._body(reader, length)
+        if status != 200:
+            raise self._refusal(status, raw)
+        result = _parse(raw).get("result")
+        copied = result.get("size") if isinstance(result, dict) else None
+        if type(copied) is not int:
+            raise PhoneError("bad_reply", "The phone did not report how much it received.")
+        return copied
+
     # MARK: Checked connections
 
     def _open(self, deadline: float) -> socket.socket:
@@ -257,16 +275,30 @@ class VphonedHttpDriver:
         return guest_refusal(error["message"], "not_found" if status == 404 else error.get("code"), error.get("hint"))
 
     def _exchange(
-        self, connection: socket.socket, verb: str, target: str, body: bytes | None, deadline: float
+        self,
+        connection: socket.socket,
+        verb: str,
+        target: str,
+        body: bytes | tuple[BinaryIO, int] | None,
+        deadline: float,
     ) -> tuple[int, int, _Reader]:
         if (verb, target.partition("?")[0]) not in _ROUTES:
             raise PhoneError("refused", f"{verb} {target.partition('?')[0]} is not one of this server's requests.")
         head = [f"{verb} {target} HTTP/1.1", "Host: localhost", "Connection: close"]
-        if body is not None:
+        chunks: Iterator[bytes] = iter(())
+        if isinstance(body, tuple):
+            stream, size = body
+            head += ["Content-Type: application/octet-stream", f"Content-Length: {size}"]
+            chunks = _file_chunks(stream, size)
+        elif body is not None:
             head += ["Content-Type: application/json", f"Content-Length: {len(body)}"]
+            chunks = iter((body,))
         connection.settimeout(_remaining(deadline))
         # The write side stays open: vphoned drops the reply when it sees the client finish early.
-        connection.sendall("\r\n".join([*head, "", ""]).encode("ascii") + (body or b""))
+        connection.sendall("\r\n".join([*head, "", ""]).encode("ascii"))
+        for chunk in chunks:
+            connection.settimeout(_remaining(deadline))
+            connection.sendall(chunk)
         reader = _Reader(connection, deadline)
         status, length = _parse_head(reader.until(b"\r\n\r\n", _MAX_HEAD_BYTES))
         return status, length, reader
@@ -341,6 +373,17 @@ def _rpc_body(method: str, params: dict[str, Any]) -> bytes:
     return body
 
 
+def _file_chunks(stream: BinaryIO, size: int) -> Iterator[bytes]:
+    left = size
+    while left:
+        with _reading():
+            chunk = stream.read(min(left, 1 << 20))
+        if not chunk:
+            raise PhoneError("file_changed", "The file became shorter while it was sent, so the upload was stopped.")
+        left -= len(chunk)
+        yield chunk
+
+
 def _remaining(deadline: float) -> float:
     remaining = deadline - time.monotonic()
     if remaining <= 0:
@@ -364,3 +407,11 @@ def _saving() -> Iterator[None]:
         yield
     except OSError as error:
         raise PhoneError("save_failed", f"Cannot save to the session folder: {error.strerror}") from None
+
+
+@contextmanager
+def _reading() -> Iterator[None]:
+    try:
+        yield
+    except OSError as error:
+        raise PhoneError("read_failed", f"Cannot read the file to send: {error.strerror}") from None

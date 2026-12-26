@@ -52,6 +52,9 @@ class PhoneDriver(Protocol):
     def pull(self, guest_path: str, destination: Path) -> int:
         """Copy one phone file to `destination` and return its size in bytes."""
 
+    def push(self, source: Path, guest_path: str) -> int:
+        """Copy one file to the phone, replacing what is there, and return its size in bytes."""
+
 
 def dropped() -> PhoneError:
     return PhoneError("connection_dropped", "The connection closed before the whole reply arrived.", retryable=True)

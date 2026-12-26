@@ -5,10 +5,13 @@ from pathlib import Path
 
 import pytest
 
-from vphone_mcp.fake.guest import FakeGuest
+from vphone_mcp.control import Control
+from vphone_mcp.fake.guest import FakeGuest, make_ipa
 from vphone_mcp.fake.http_guest import FAKE_ECID, FakeHttpGuest
 from vphone_mcp.http_driver import VphonedHttpDriver
+from vphone_mcp.inbox import Inbox
 from vphone_mcp.machines import Machines, WindowsPhone
+from vphone_mcp.permissions import Permissions
 from vphone_mcp.phone import Phone
 from vphone_mcp.session import Session
 from vphone_mcp.socket_driver import MAX_REPLY_BYTES, VphoneSocketDriver
@@ -53,16 +56,45 @@ def library(tmp_path: Path) -> Path:
 
 
 @pytest.fixture
-def tools(platform: str, guest: FakeGuest, library: Path, tmp_path: Path) -> Tools:
+def permissions() -> Permissions:
+    return Permissions()
+
+
+@pytest.fixture
+def machines(platform: str, guest: FakeGuest, library: Path, tmp_path: Path, permissions: Permissions) -> Machines:
     on_windows = platform == "windows"
-    machines = Machines(
+    return Machines(
         library,
         () if on_windows else ("alpha",),
         {"alpha": WindowsPhone(library / "alpha", 4456)} if on_windows else {},
+        permissions=permissions,
         driver_factory=lambda folder: VphoneSocketDriver(folder / "vphone.sock", connect=guest.connect),
         windows_driver_factory=lambda phone: VphonedHttpDriver(
             phone.folder, phone.port, identify=lambda _: "fake", connect=guest.connect
         ),
         windows_running=tmp_path / "running",
     )
-    return Tools(machines, Session(tmp_path / "sessions"))
+
+
+@pytest.fixture
+def session(tmp_path: Path) -> Session:
+    return Session(tmp_path / "sessions")
+
+
+@pytest.fixture
+def tools(machines: Machines, session: Session) -> Tools:
+    return Tools(machines, session)
+
+
+@pytest.fixture
+def inbox(tmp_path: Path) -> Inbox:
+    folder = tmp_path / "inbox"
+    folder.mkdir()
+    (folder / "hello.ipa").write_bytes(make_ipa())
+    (folder / "note.txt").write_bytes(b"hello phone")
+    return Inbox(folder)
+
+
+@pytest.fixture
+def control(machines: Machines, session: Session, inbox: Inbox) -> Control:
+    return Control(machines, session, inbox)

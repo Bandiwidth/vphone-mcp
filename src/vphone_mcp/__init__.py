@@ -1,6 +1,6 @@
-"""Read-only MCP server for vphone virtual iPhones."""
+"""MCP server for vphone virtual iPhones. Read-only unless the user allows more in its settings."""
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 PINNED_VPHONE_VERSION = "3.4.6"
 PINNED_VPHONE_COMMIT = "97ab31508c0459eac1fa8fc67902be8fda889954"

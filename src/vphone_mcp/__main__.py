@@ -4,6 +4,8 @@ import logging
 import os
 import sys
 
+from .control import Control
+from .inbox import Inbox
 from .machines import Config, Machines
 from .server import build_server
 from .session import Session
@@ -18,8 +20,10 @@ def main() -> None:
         config = Config.from_env()
     except ValueError as error:
         sys.exit(f"vphone-mcp: {error}")
-    tools = Tools(Machines(config.library, config.allowed, config.windows), Session(config.artifacts))
-    build_server(tools).run(transport="stdio")
+    machines = Machines(config.library, config.allowed, config.windows, permissions=config.permissions)
+    session = Session(config.artifacts)
+    control = Control(machines, session, Inbox(config.inbox))
+    build_server(Tools(machines, session), control).run(transport="stdio")
 
 
 if __name__ == "__main__":

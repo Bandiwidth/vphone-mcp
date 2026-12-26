@@ -3,6 +3,10 @@
     "vphone-demo": {
       "command": "${workspaceFolder}/.venv/Scripts/python.exe",
       "args": ["-m", "vphone_mcp.fake.demo", "--data", "${workspaceFolder}/demo-data"]
+    },
+    "vphone-demo-control": {
+      "command": "${workspaceFolder}/.venv/Scripts/python.exe",
+      "args": ["-m", "vphone_mcp.fake.demo", "--data", "${workspaceFolder}/demo-data", "--allow-everything"]
     }
   }
 }

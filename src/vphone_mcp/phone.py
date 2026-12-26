@@ -1,4 +1,4 @@
-"""One phone, whatever the driver: read-only guard, retries, and what this phone really supports."""
+"""One phone, whatever the driver: permission guard, retries, and what this phone really supports."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from typing import Any, TypeVar
 
 from .driver import Capture, PhoneDriver
 from .errors import PhoneError, not_supported
+from .permissions import ACTION_METHODS, CHANGE, DESTROY, Permissions
 
 T = TypeVar("T")
 
@@ -19,6 +20,7 @@ READ_ONLY_METHODS = frozenset(
         "apps.info",
         "apps.list",
         "device.info",
+        "device.screen",
         "files.find",
         "files.list",
         "files.read",
@@ -27,18 +29,30 @@ READ_ONLY_METHODS = frozenset(
         "methods.list",
         "ui.ocr",
         "ui.tree",
+        "ui.wait",
+        "ui.wait_gone",
     }
 )
 
 _CONNECT_ATTEMPTS = 5
 _DROP_ATTEMPTS = 2
 _METHODS_TTL = 300.0
+# After these, nobody can tell whether the phone carried out the request.
+_UNCERTAIN = frozenset({"connection_dropped", "timeout", "not_connected", "bad_reply", "reply_too_large"})
 
 
 class Phone:
-    def __init__(self, name: str, driver: PhoneDriver, *, sleep: Callable[[float], None] = time.sleep) -> None:
+    def __init__(
+        self,
+        name: str,
+        driver: PhoneDriver,
+        permissions: Permissions | None = None,
+        *,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
         self.name = name
         self.driver = driver
+        self._permissions = permissions or Permissions()
         self._sleep = sleep
         self._lock = threading.Lock()
         self._methods: dict[str, dict[str, Any]] | None = None
@@ -80,19 +94,59 @@ class Phone:
                     self._methods = None
             raise
 
-    def _require(self, method: str, params: dict[str, Any]) -> None:
+    def check_action(self, method: str, params: dict[str, Any]) -> None:
+        """Refuse what the settings do not allow or this phone does not offer, before anything is sent."""
+        permission = ACTION_METHODS.get(method)
+        if permission is None:
+            raise PhoneError("refused", f"{method} is not one of the methods this server uses.")
+        self._permissions.require(permission)
+        self._require(method, params, action=True)
+
+    def act(self, method: str, params: dict[str, Any] | None = None, *, timeout: float = 30) -> dict[str, Any]:
+        """Send a method that changes the phone or reads a secret. A change is sent once and never repeated."""
+        params = {k: v for k, v in (params or {}).items() if v is not None}
+        self.check_action(method, params)
+        permission = ACTION_METHODS[method]
+        if permission == DESTROY and self.methods()[method].get("force", "never") != "never":
+            params["force"] = True
+        if permission not in (CHANGE, DESTROY):
+            return self._retry(lambda: self.driver.rpc(method, params, timeout=timeout))
+        return self._once(lambda: self.driver.rpc(method, params, timeout=timeout))
+
+    def push(self, source: Path, guest_path: str) -> int:
+        self._permissions.require(CHANGE)
+        self.ping()
+        return self._once(lambda: self.driver.push(source, guest_path))
+
+    @staticmethod
+    def _once(action: Callable[[], T]) -> T:
+        try:
+            return action()
+        except PhoneError as error:
+            if error.code not in _UNCERTAIN:
+                raise
+            raise PhoneError(
+                "outcome_unknown",
+                "The phone did not confirm the action. It may or may not have happened, so it was not repeated.",
+                hint="Look at the phone first, for example with a screenshot, before you decide to do it again.",
+                details={"cause": error.code},
+            ) from None
+
+    def _require(self, method: str, params: dict[str, Any], *, action: bool = False) -> None:
         try:
             row = self.methods().get(method) or self.methods(refresh=True).get(method)
         except PhoneError as error:
-            if error.code not in {"connection_dropped", "reply_too_large", "not_supported"}:
+            if action or error.code not in {"connection_dropped", "reply_too_large", "not_supported"}:
                 raise
             # The list is by far the largest reply. When only it cannot be read, let the phone answer the
             # call itself: it names an unknown method, and that becomes the same not_supported error.
             return
         if row is None:
             raise not_supported(method)
-        if row.get("force", "never") != "never":
-            raise PhoneError("refused", f"This phone says {method} needs confirmation, so it is not read-only.")
+        if row.get("force", "never") != "never" and ACTION_METHODS.get(method) != DESTROY:
+            raise PhoneError(
+                "refused", f"This phone says {method} needs confirmation, so this server does not send it."
+            )
         declared = row.get("params")
         if isinstance(declared, list):
             names = {p.get("name") for p in declared if isinstance(p, dict)}
@@ -101,7 +155,7 @@ class Phone:
                     raise not_supported(f"{method} parameter {name}")
 
     def _retry(self, action: Callable[[], T]) -> T:
-        """Safe to repeat because every request this server sends is read-only."""
+        """Only for requests that read. One that changes the phone goes through `_once`."""
         failures: dict[str, int] = {}
         while True:
             try:

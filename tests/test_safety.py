@@ -73,6 +73,8 @@ def test_config_paths(tmp_path: Path):
     assert (config.library, config.allowed) == (tmp_path, ("a", "b"))
     with pytest.raises(ValueError, match="absolute"):
         Config.from_env({"VPHONE_MCP_ARTIFACTS": "relative"})
+    with pytest.raises(ValueError, match="VPHONE_MCP_INBOX"):
+        Config.from_env({"VPHONE_MCP_INBOX": "relative"})
 
 
 def test_linked_machine_is_refused(library: Path, tmp_path: Path):

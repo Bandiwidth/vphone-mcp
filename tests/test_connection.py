@@ -158,9 +158,10 @@ def test_method_that_now_needs_force_is_refused(make_phone, guest: FakeGuest):
     fails("refused", make_phone().call, "apps.list")
 
 
-def test_socket_driver_sends_no_other_verbs(guest: FakeGuest):
+@pytest.mark.parametrize("verb", ["tap", "swipe", "key", "shell", "snapshot", "stop", "network"])
+def test_socket_driver_sends_no_other_verbs(guest: FakeGuest, verb: str):
     driver = VphoneSocketDriver(Path("x"), connect=guest.connect)
-    fails("refused", driver._request, {"t": "push"}, timeout=1)
+    fails("refused", driver._request, {"t": verb}, timeout=1)
     assert guest.requests == []
 
 

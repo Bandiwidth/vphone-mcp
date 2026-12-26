@@ -32,7 +32,8 @@ _NOT_CONNECTED = (
     "the guest agent is not connected",
     "客户机代理未连接",
 )
-_VERBS = frozenset({"ping", "rpc", "screenshot", "pull"})
+# vphone's own `tap` and `swipe` requests are left out on purpose: they take pixels, and `input.*` takes points.
+_VERBS = frozenset({"ping", "rpc", "screenshot", "pull", "push"})
 
 
 def connect_unix(path: Path, timeout: float) -> socket.socket:
@@ -121,6 +122,14 @@ class VphoneSocketDriver:
         self._require_file(destination)
         return destination.stat().st_size
 
+    def push(self, source: Path, guest_path: str) -> int:
+        request = {"t": "push", "local": str(source), "path": guest_path, "mode": "644"}
+        result = self._request(request, timeout=1800).get("result")
+        size = result.get("size") if isinstance(result, dict) else None
+        if type(size) is not int:
+            raise PhoneError("bad_reply", "vphone did not report how much it copied.")
+        return size
+
     @staticmethod
     def _require_file(path: Path) -> None:
         if path.is_symlink() or not path.is_file():
@@ -128,7 +137,7 @@ class VphoneSocketDriver:
 
     def _request(self, body: dict[str, Any], *, timeout: float) -> dict[str, Any]:
         if body["t"] not in _VERBS:
-            raise PhoneError("refused", f"The socket request {body['t']!r} is not read-only.")
+            raise PhoneError("refused", f"The socket request {body['t']!r} is not one this server sends.")
         line = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode() + b"\n"
         if len(line) > MAX_REQUEST_BYTES:
             raise PhoneError("request_too_large", "The request is larger than vphone accepts (1 MiB).")

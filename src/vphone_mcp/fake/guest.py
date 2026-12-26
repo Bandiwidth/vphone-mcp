@@ -10,6 +10,7 @@ It opens no port: each connection is one end of an in-process socket pair.
 from __future__ import annotations
 
 import base64
+import io
 import json
 import plistlib
 import posixpath
@@ -17,6 +18,7 @@ import socket
 import struct
 import threading
 import time
+import zipfile
 import zlib
 from collections import deque
 from collections.abc import Callable
@@ -35,6 +37,15 @@ _TYPES: dict[str, tuple[type, ...]] = {
     "object": (dict,),
     "any": (object,),
 }
+
+
+def make_ipa(bundle_id: str = "com.example.hello", version: str = "1.0") -> bytes:
+    """An app archive with an Info.plist and nothing that could run."""
+    info = {"CFBundleIdentifier": bundle_id, "CFBundleName": "Hello", "CFBundleShortVersionString": version}
+    data = io.BytesIO()
+    with zipfile.ZipFile(data, "w") as archive:
+        archive.writestr("Payload/Hello.app/Info.plist", plistlib.dumps(info))
+    return data.getvalue()
 
 
 class GuestRefusal(Exception):
@@ -124,6 +135,44 @@ def _apps() -> list[dict[str, Any]]:
     ]
 
 
+def _elements() -> list[dict[str, Any]]:
+    return [
+        {
+            "label": "Demo Notes",
+            "role": "header",
+            "clickable": False,
+            "visible": True,
+            "x": 196.0,
+            "y": 80.0,
+        },
+        {
+            "label": "New note",
+            "role": "button",
+            "clickable": True,
+            "visible": True,
+            "x": 350.0,
+            "y": 80.0,
+        },
+        {
+            "label": "Password",
+            "role": "secure text field",
+            "value": "not-a-real-password",
+            "clickable": True,
+            "visible": True,
+            "x": 196.0,
+            "y": 300.0,
+        },
+        {
+            "label": "Hidden",
+            "role": "button",
+            "clickable": True,
+            "visible": False,
+            "x": 10.0,
+            "y": 2000.0,
+        },
+    ]
+
+
 class FakeGuest:
     version = PINNED_VPHONE_VERSION
     udid = "00000000-FAKE"
@@ -138,6 +187,17 @@ class FakeGuest:
         self.catalog: dict[str, Method] = {k: v for k, v in pinned(self.version).items() if k not in missing}
         self.missing_params = missing_params
         self.files = demo_files() if guest_files is None else guest_files
+        self.folders = {"/private/var/mobile/Documents", "/private/var/tmp", "/private/tmp"}
+        # Symbolic links to folders: the link's path, and where it leads.
+        self.links: dict[str, str] = {}
+        self.apps = _apps()
+        self.foreground = "com.example.demonotes"
+        self.elements = _elements()
+        self.screen = {"width": 393.0, "height": 852.0, "scale": 3.0, "locked": False, "screen_off": False}
+        self.clipboard = "not-a-real-clipboard-secret"
+        self.keychain = {("genp", "demo@example.com", "DemoNotes"): "not-a-real-keychain-secret"}
+        self.typed = ""
+        self.touches: list[dict[str, Any]] = []
         self.requests: list[dict[str, Any]] = []
         # Each entry spoils one request, in order: drop, drop_mid_reply, not_connected, mid_call_drop, paused,
         # garbage, hang, or bytes to send as they are.
@@ -214,6 +274,11 @@ class FakeGuest:
                     "ok": True,
                     "result": {"path": request["path"], "local": request["local"], "size": len(data)},
                 }
+            if verb == "push":
+                data = Path(request["local"]).read_bytes()
+                self.files[request["path"]] = data
+                result = {"path": request["path"], "local": request["local"], "size": len(data)}
+                return {"ok": True, "result": result}
             return {"ok": False, "error": f"unknown command: {verb}"}
         except GuestRefusal as refusal:
             detail = {"code": refusal.code, "message": str(refusal)}
@@ -325,7 +390,7 @@ class FakeGuest:
     def _apps_list(self, params: dict[str, Any]) -> dict[str, Any]:
         wanted = params.get("filter", "all")
         apps = []
-        for app in _apps():
+        for app in self.apps:
             running = app["pid"] > 0
             if wanted in ("system", "user") and app["type"] != wanted or wanted == "running" and not running:
                 continue
@@ -334,19 +399,24 @@ class FakeGuest:
         return self._paged(apps, params, "apps")
 
     def _apps_info(self, params: dict[str, Any]) -> dict[str, Any]:
-        for app in _apps():
-            if app["bundle_id"] == params["bundle_id"]:
-                return {k: v for k, v in app.items() if k != "pid"} | {
-                    "running": app["pid"] > 0,
-                    "entitlements": {"application-identifier": f"DEMO.{app['bundle_id']}"},
-                }
-        raise GuestRefusal("not_found", f"No app with bundle id {params['bundle_id']}")
+        app = self._app(params["bundle_id"])
+        return {k: v for k, v in app.items() if k != "pid"} | {
+            "running": app["pid"] > 0,
+            "entitlements": {"application-identifier": f"DEMO.{app['bundle_id']}"},
+        }
+
+    def _app(self, bundle_id: str) -> dict[str, Any]:
+        for app in self.apps:
+            if app["bundle_id"] == bundle_id:
+                return app
+        raise GuestRefusal("not_found", f"No app with bundle id {bundle_id}")
 
     def _apps_foreground(self, _: dict[str, Any]) -> dict[str, Any]:
+        app = self._app(self.foreground)
         return {
-            "bundle_id": "com.example.demonotes",
-            "name": "Demo Notes",
-            "pid": 402,
+            "bundle_id": app["bundle_id"],
+            "name": app["name"],
+            "pid": app["pid"],
             "source": "fake",
             "verified": True,
         }
@@ -354,25 +424,32 @@ class FakeGuest:
     def _files_list(self, params: dict[str, Any]) -> dict[str, Any]:
         folder = params["path"].rstrip("/")
         names: dict[str, bytes | None] = {}
-        for path, data in self.files.items():
-            if path.startswith(folder + "/"):
+        for path, data in [*self.files.items(), *((f"{f}/", None) for f in [*self.folders, *self.links])]:
+            if path.startswith(folder + "/") and path != folder + "/":
                 first, _, rest = path[len(folder) + 1 :].partition("/")
                 names[first] = None if rest else data
-        if not names:
+        if not names and folder not in self.folders:
             raise GuestRefusal("not_found", f"{params['path']}: No such file or directory")
         entries = [
             {
                 "name": name,
                 "path": f"{folder}/{name}",
-                "type": "dir" if data is None else "file",
+                "type": "link" if f"{folder}/{name}" in self.links else "dir" if data is None else "file",
                 "size": 96 if data is None else len(data),
                 "perm": "755" if data is None else "644",
                 "mtime": 1798300000.0,
-                "link_target_dir": False,
+                "link_target_dir": f"{folder}/{name}" in self.links,
             }
+            | ({"resolved_path": self._real(f"{folder}/{name}")} if data is None else {})
             for name, data in sorted(names.items())
         ]
         return self._paged(entries, params, "entries") | {"path": params["path"]}
+
+    def _real(self, path: str) -> str:
+        for link, target in self.links.items():
+            if path == link or path.startswith(link + "/"):
+                return target + path[len(link) :]
+        return path
 
     def _files_find(self, params: dict[str, Any]) -> dict[str, Any]:
         root = params["root"].rstrip("/") + "/"
@@ -439,41 +516,7 @@ class FakeGuest:
         return page | {"count": len(page["crashes"])}
 
     def _ui_tree(self, params: dict[str, Any]) -> dict[str, Any]:
-        elements = [
-            {
-                "label": "Demo Notes",
-                "role": "header",
-                "clickable": False,
-                "visible": True,
-                "x": 196.0,
-                "y": 80.0,
-            },
-            {
-                "label": "New note",
-                "role": "button",
-                "clickable": True,
-                "visible": True,
-                "x": 350.0,
-                "y": 80.0,
-            },
-            {
-                "label": "Password",
-                "role": "secure text field",
-                "value": "not-a-real-password",
-                "clickable": True,
-                "visible": True,
-                "x": 196.0,
-                "y": 300.0,
-            },
-            {
-                "label": "Hidden",
-                "role": "button",
-                "clickable": True,
-                "visible": False,
-                "x": 10.0,
-                "y": 2000.0,
-            },
-        ]
+        elements = self.elements
         if params.get("visible_only"):
             elements = [e for e in elements if e["visible"]]
         if params.get("clickable_only"):
@@ -487,3 +530,185 @@ class FakeGuest:
 
     def _ui_ocr(self, _: dict[str, Any]) -> dict[str, Any]:
         return {"blocks": [{"text": "Demo Notes", "confidence": 0.98}], "count": 1, "engine": "fake"}
+
+    # MARK: Screen control
+
+    def _matches(self, params: dict[str, Any]) -> list[dict[str, Any]]:
+        if "text" not in params and "identifier" not in params:
+            raise GuestRefusal("invalid_param", "text or identifier is required")
+        by_identifier = "identifier" in params
+        wanted = (params["identifier"] if by_identifier else params["text"]).casefold()
+        names = ("identifier", "label") if by_identifier else ("label", "identifier", "value")
+        role = params.get("role", "element")
+
+        def fits(element: dict[str, Any]) -> bool:
+            texts = [str(element.get(name, "")).casefold() for name in names]
+            hit = any(wanted == t if params.get("match") == "exact" else wanted in t for t in texts)
+            right_role = role == "element" or (element["clickable"] if role == "control" else element["role"] == role)
+            return hit and right_role and element["visible"]
+
+        return [element for element in self.elements if fits(element)]
+
+    def _nth(self, params: dict[str, Any]) -> dict[str, Any] | None:
+        return next(iter(self._matches(params)[params.get("index", 0) :]), None)
+
+    def _ui_wait(self, params: dict[str, Any]) -> dict[str, Any]:
+        element = self._nth(params)
+        # How a real phone answers when time runs out is not documented. The tools accept a refusal or found: false.
+        if element is None:
+            raise GuestRefusal("not_found", "The element did not appear in time")
+        return {"found": True, "disappeared": False, "element": element, "waited_ms": 0}
+
+    def _ui_wait_gone(self, params: dict[str, Any]) -> dict[str, Any]:
+        element = self._nth(params)
+        return {"found": False, "disappeared": element is None, "element": element or {}, "waited_ms": 0}
+
+    def _ui_tap_element(self, params: dict[str, Any]) -> dict[str, Any]:
+        element = self._nth(params)
+        if element is None:
+            raise GuestRefusal("not_found", "No element matches")
+        self.touches.append({"element": element["label"], "x": element["x"], "y": element["y"]})
+        return {"tapped": True, "element": element}
+
+    def _device_screen(self, _: dict[str, Any]) -> dict[str, Any]:
+        return {"orientation": 1, **self.screen}
+
+    def _input_tap(self, params: dict[str, Any]) -> dict[str, Any]:
+        self.touches.append(params)
+        return {"x": params["x"], "y": params["y"]}
+
+    _input_double_tap = _input_tap
+
+    def _input_long_press(self, params: dict[str, Any]) -> dict[str, Any]:
+        return self._input_tap(params) | {"seconds": params.get("seconds", 1)}
+
+    def _input_swipe(self, params: dict[str, Any]) -> dict[str, Any]:
+        self.touches.append(params)
+        return {"from": params["from"], "to": params["to"]}
+
+    def _input_type(self, params: dict[str, Any]) -> dict[str, Any]:
+        self.typed += params["text"]
+        return {"method": "fake", "sent": len(params["text"])}
+
+    _input_paste = _input_type
+
+    def _input_button(self, params: dict[str, Any]) -> dict[str, Any]:
+        return {"button": params["name"], "method": "fake"}
+
+    def _input_key(self, params: dict[str, Any]) -> dict[str, Any]:
+        return {"key": params["name"], "dispatched": True}
+
+    def _screen_unlock(self, _: dict[str, Any]) -> dict[str, Any]:
+        before = dict(self.screen)
+        self.screen |= {"locked": False, "screen_off": False}
+        return {
+            "locked": False,
+            "screen_off": False,
+            "was_locked": before["locked"],
+            "was_screen_off": before["screen_off"],
+        }
+
+    # MARK: App and file control
+
+    def _apps_launch(self, params: dict[str, Any]) -> dict[str, Any]:
+        app = self._app(params["bundle_id"])
+        app["pid"] = app["pid"] or 500
+        self.foreground = app["bundle_id"]
+        return {"pid": app["pid"], "frontmost_verified": True}
+
+    def _apps_terminate(self, params: dict[str, Any]) -> dict[str, Any]:
+        app = self._app(params["bundle_id"])
+        pids = [app["pid"]] if app["pid"] else []
+        app["pid"] = 0
+        return {"already_stopped": not pids, "killed": app["bundle_id"], "pids": pids}
+
+    def _apps_open_url(self, params: dict[str, Any]) -> dict[str, Any]:
+        return {"url": params["url"], "bundle_id": params.get("bundle_id")}
+
+    def _apps_install(self, params: dict[str, Any]) -> dict[str, Any]:
+        with zipfile.ZipFile(io.BytesIO(self._file(params["path"]))) as archive:
+            info = plistlib.loads(archive.read("Payload/Hello.app/Info.plist"))
+        del self.files[params["path"]]
+        bundle_id = info["CFBundleIdentifier"]
+        old = [app for app in self.apps if app["bundle_id"] == bundle_id]
+        self.apps = [app for app in self.apps if app not in old]
+        self.apps.append(
+            {
+                "bundle_id": bundle_id,
+                "name": info["CFBundleName"],
+                "version": info["CFBundleShortVersionString"],
+                "type": "user",
+                "bundle_path": f"/private/var/containers/Bundle/Application/{bundle_id}/Hello.app",
+                "pid": 0,
+            }
+        )
+        return {
+            "bundle_container": "fake",
+            "bundle_id": bundle_id,
+            "bundle_path": "fake",
+            "containerized": True,
+            "data_container": "fake",
+            "method": "fake",
+            "msg": "Installed",
+            "plugins": [],
+            "registration": "User",
+            "unregistered_plugins": [],
+            "upgraded": bool(old),
+        }
+
+    def _apps_uninstall(self, params: dict[str, Any]) -> dict[str, Any]:
+        self.apps.remove(self._app(params["bundle_id"]))
+        return {"uninstalled": params["bundle_id"], "removed_containers": []}
+
+    def _files_mkdir(self, params: dict[str, Any]) -> dict[str, Any]:
+        self.folders.add(params["path"])
+        return {"created": True, "path": params["path"]}
+
+    def _files_copy(self, params: dict[str, Any]) -> dict[str, Any]:
+        self.files[params["to"]] = self._file(params["from"])
+        return {"source": params["from"], "destination": params["to"]}
+
+    def _files_rename(self, params: dict[str, Any]) -> dict[str, Any]:
+        result = self._files_copy(params)
+        del self.files[params["from"]]
+        return result
+
+    def _files_remove(self, params: dict[str, Any]) -> dict[str, Any]:
+        if params["path"] in self.folders:
+            self.folders.remove(params["path"])
+        else:
+            self._file(params["path"])
+            del self.files[params["path"]]
+        return {"path": params["path"], "removed": True}
+
+    # MARK: Secrets
+
+    def _clipboard_get(self, _: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "change_count": 1,
+            "has_image": False,
+            "has_text": bool(self.clipboard),
+            "items": 1,
+            "method": "fake",
+            "text": self.clipboard,
+            "types": ["public.utf8-plain-text"],
+        }
+
+    def _keychain_list(self, params: dict[str, Any]) -> dict[str, Any]:
+        items = [
+            {"class": kind, "account": account, "service": service, "source": "security", "valueEncoding": "hidden"}
+            for kind, account, service in self.keychain
+            if params.get("class", kind) == kind
+        ]
+        return {"count": len(items), "diag": [], "items": items}
+
+    def _keychain_get(self, params: dict[str, Any]) -> dict[str, Any]:
+        for (kind, account, service), value in self.keychain.items():
+            if (
+                kind == params.get("class", "genp")
+                and params.get("account", account) == account
+                and params.get("service", service) == service
+                and "server" not in params
+            ):
+                return {"ok": True, "value": value}
+        raise GuestRefusal("not_found", "Keychain item not found")

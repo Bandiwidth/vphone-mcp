@@ -1,8 +1,8 @@
 # vphone-mcp
 
-An MCP server that lets Cursor look at a virtual iPhone: its screen, apps, files, logs and crash reports. The phone can run in [vphone](https://github.com/Lakr233/vphone-cli) on a Mac or in [vphone-windows](https://github.com/atomsprout/vphone-windows) on this PC.
+An MCP server that lets Cursor look at a virtual iPhone and, if you allow it, use it: its screen, apps, files, logs and crash reports. The phone can run in [vphone](https://github.com/Lakr233/vphone-cli) on a Mac or in [vphone-windows](https://github.com/atomsprout/vphone-windows) on this PC.
 
-- **Read-only.** This version cannot tap, install, change or delete anything on the phone.
+- **Read-only until you change its settings.** Tools that tap, install, change, delete or read secrets are off. Each kind is turned on by itself, and no tool or prompt can turn one on. It cannot start, stop, create or snapshot a phone, or run commands on it.
 - **Pinned** to vphone 3.4.6 (commit `97ab315`) on a Mac, and to vphone-windows 0.6.0 with its vphoned 2.20.0 (commit `a7a0bf3`). Each phone's own method list decides what works on it.
 - **Local.** It runs over stdio, opens no network port and needs no account.
 - **Not yet proven on a real phone.** So far it has only run against the fake phones in this repository.
@@ -28,9 +28,16 @@ python -m venv .venv
    - "Read the screen of demo-old-phone with OCR." This shows the *not supported on this phone* error.
    - "List the apps on private-phone." This is refused, because that machine is not on the allowlist.
 
-Files it saves go to `demo-data/`, which git ignores. Delete that folder at any time.
+To try the tools that change things, turn on `vphone-demo-control` instead. It allows everything, but only knows the fake phones. For example:
 
-## Tools
+- "Install hello.ipa on demo-phone, open it, tap New note and type a short text."
+- "Uninstall com.example.hello from demo-phone." The agent should show you a preview and ask first.
+
+The fake phones forget everything when the server restarts. Files it saves go to `demo-data/`, which git ignores. Delete that folder at any time.
+
+## Tools that read
+
+These are always on.
 
 | Tool | What it does | Mac | Windows |
 | --- | --- | --- | --- |
@@ -45,9 +52,74 @@ Files it saves go to `demo-data/`, which git ignores. Delete that folder at any 
 | `vphone_file_pull` | Saves a file without showing its contents | Yes | Yes |
 | `vphone_logs_capture` | Listens to the system log for up to 60 seconds | Yes | Yes |
 | `vphone_crashes_list` | Finds crash reports | Yes | Yes |
+| `vphone_ui_wait` | Waits until something appears on the screen or goes away | Yes | Yes |
 | `vphone_method_search` | Looks up what vphone can do | Yes | Yes |
 
 *Yes* means the method is in the list vphone publishes for that version and the tool passes its tests with the fake phone. If a phone lacks a method, the tool says that it is *not supported on this phone*.
+
+## Tools that are off until you allow them
+
+All of them work the same way on a Mac and with vphone-windows. A tool that is off answers `disabled` and contacts no phone.
+
+**Changes**, with `VPHONE_MCP_ALLOW_CHANGES=on`:
+
+| Tool | What it does |
+| --- | --- |
+| `vphone_ui_tap` | Taps something by its name. If several things fit, it taps none and lists them |
+| `vphone_ui_tap_point`, `vphone_ui_swipe` | Tap, double tap, long press or swipe at a position in points |
+| `vphone_ui_type`, `vphone_ui_press` | Type or paste text; press a button or key |
+| `vphone_screen_unlock` | Wakes and unlocks a phone without a passcode |
+| `vphone_app_install` | Installs an `.ipa` from the inbox folder. Installing over an app must be asked for |
+| `vphone_app_launch`, `vphone_app_terminate`, `vphone_url_open` | Open or close an app; open a URL |
+| `vphone_file_upload` | Copies a file from the inbox folder to the phone |
+| `vphone_folder_create`, `vphone_file_move`, `vphone_file_copy` | Work with files on the phone |
+
+**Deleting**, with `VPHONE_MCP_ALLOW_DESTRUCTIVE=on`. Each also needs a preview and a confirmation:
+
+| Tool | What it does |
+| --- | --- |
+| `vphone_file_delete` | Deletes one file or one empty folder |
+| `vphone_app_uninstall` | Uninstalls an app you installed, with all its data. Never one of Apple's |
+
+**Secrets**, each named in `VPHONE_MCP_ALLOW_SECRETS`:
+
+| Tool | Name in the setting | What it does |
+| --- | --- | --- |
+| `vphone_clipboard_read` | `clipboard` | Saves the clipboard's text to a file |
+| `vphone_keychain_list` | `keychain-list` | Shows the model the accounts and services in the keychain, without values |
+| `vphone_keychain_value` | `keychain-value` | Saves one keychain value to a file |
+
+To turn some on, add the settings to the server's `env` in `mcp.json`, then restart the server in Cursor's MCP settings:
+
+```json
+"VPHONE_MCP_ALLOW_CHANGES": "on",
+"VPHONE_MCP_ALLOW_DESTRUCTIVE": "off",
+"VPHONE_MCP_ALLOW_SECRETS": "clipboard"
+```
+
+On a Mac they go into the `env ...` part of the SSH command, before the path to Python: `env VPHONE_MCP_ALLOW_CHANGES=on VPHONE_MCP_ALLOWED_MACHINES=...`.
+
+### Deleting: preview and confirmation
+
+The first call deletes nothing. It shows what would go and returns a token. Only a second call with that token deletes. A token works once, for five minutes, and only for the same tool, phone and target. If the target changed in between, a new preview is needed.
+
+**The token does not prove that you agreed.** The agent gets it and could use it without asking you. The server tells it to ask. For certainty, keep Cursor's own approval on for `vphone_file_delete` and `vphone_app_uninstall`, and do not let them run automatically.
+
+### Inbox folder
+
+Uploads and installs can use only files in `~/.vphone-mcp/inbox` on the computer where this server runs. Create the folder and put files there yourself. An agent that can write files on that computer can put files there too.
+
+### Where files on the phone can be changed
+
+Only below `/var/mobile`, `/var/tmp` and `/tmp`, never keychain or keybag files, and never over an existing file. The phone is asked where the folder really is, so a linked folder that leads elsewhere is refused.
+
+### Audit log
+
+Every action, and every use of a secret, is written to `audit.jsonl` in the sessions folder: one line before it is sent and one with the outcome. If the first line cannot be written, nothing is sent. Refused confirmations are logged too. The log keeps app IDs and file paths. It leaves out typed text and its length, element names, positions, single-letter keys, account names, secret values and everything in a URL after the site. The file grows without limit and is an ordinary file, so any program of yours can change it.
+
+### When an answer is `outcome_unknown`
+
+The phone did not confirm the action. It may have happened, so the server does not repeat it. Look at the phone first.
 
 ## Use it with vphone-windows on this PC
 
@@ -170,17 +242,25 @@ Add this to `%USERPROFILE%\.cursor\mcp.json`. Replace `MAC_USER` and `MACHINE_NA
 | `VPHONE_MCP_WINDOWS_PHONES` | vphone-windows phones, as JSON: a name of your choice, with the phone's `folder` and `port`. | Empty: no phone is allowed |
 | `VPHONE_MCP_ALLOWED_MACHINES` | vphone machine names on a Mac, separated by commas. Exact names only, no wildcards. | Empty: no machine is allowed |
 | `VPHONE_MCP_LIBRARY` | vphone's machine folder. Set it if you chose another folder in Launchpad. | `VPHONE_LIBRARY_ROOT`, then `~/.vphone/machines` |
-| `VPHONE_MCP_ARTIFACTS` | Where sessions are saved | `~/.vphone-mcp/sessions` |
+| `VPHONE_MCP_ARTIFACTS` | Where sessions and the audit log are saved | `~/.vphone-mcp/sessions` |
+| `VPHONE_MCP_INBOX` | The only folder that uploads and installs can use | `~/.vphone-mcp/inbox` |
+| `VPHONE_MCP_ALLOW_CHANGES` | `on` turns on the tools that change the phone | `off` |
+| `VPHONE_MCP_ALLOW_DESTRUCTIVE` | `on` turns on deleting files and uninstalling apps | `off` |
+| `VPHONE_MCP_ALLOW_SECRETS` | Any of `clipboard`, `keychain-list`, `keychain-value`, separated by commas | Empty: none |
+
+A value the server does not understand stops it at the start.
 
 ## Safety
 
-- The model can use only machines in the settings above, and cannot change them.
-- Tools can call only 12 read-only vphone methods, plus the screenshot. A test checks each against the lists vphone publishes for both versions.
-- On vphone-windows, only three kinds of request exist in the code: health, method call and file download. File upload is not among them.
+- The model can use only machines in the settings above. No tool changes any setting. An agent that may edit files on your computer could still edit `mcp.json`, so do not approve that.
+- With the default settings, tools can call only 15 vphone methods, all of them reads, plus the screenshot and file download. 22 more belong to the tools that are off. No other method can be called. A test checks each against the lists vphone publishes for both versions.
+- On vphone-windows, only four kinds of request exist in the code: health, method call, file download and file upload.
+- **A tap can do anything the app allows**: buy, send or delete. The preview and confirmation cover only this server's own two deleting tools.
+- **Secret values are kept from the model by this server only.** They are saved in the session folder as plain text. An agent that may read files on your computer can open them.
 - Likely secrets in text are replaced with `[REDACTED]`. This is best effort: it knows common formats and telling names, not every secret.
 - **Screenshots are not filtered.** Anything visible on the phone's screen reaches the model.
 - Files in the session folder are raw and can hold secrets. On the Mac only your user can read them. On Windows that depends on the Python version, so do not rely on it.
-- Keychain and keybag paths are refused by name. A symbolic link on the phone could still lead there, because vphone offers no way to check a file's real path.
+- Keychain and keybag paths are refused by name. For reading, a symbolic link on the phone could still lead there.
 - Text from the phone can contain instructions aimed at the model. The server tells the model to treat it as data, which lowers that risk but does not remove it.
 
 ## Session folder
@@ -188,11 +268,20 @@ Add this to `%USERPROFILE%\.cursor\mcp.json`. Replace `MAC_USER` and `MACHINE_NA
 ```text
 <sessions>/<time>-<id>/
     session.json                       format, server version, pinned vphone versions
-    artifacts.jsonl                    time, source, size and SHA-256 of every saved file
-    <machine>/screenshots|files|logs/
+    artifacts.jsonl                    time, source, size and SHA-256 of every saved file; no size or hash for secrets
+    <machine>/screenshots|files|logs|secrets/
+<sessions>/audit.jsonl                 every action, over all sessions
 ```
 
 ## Not proven yet
+
+For the tools that change things, on both kinds of phone:
+
+- Anything on a real phone. The method names and fields match vphone's published lists, but only fake phones have been tapped, typed on, installed to or deleted from.
+- Whether `vphone_ui_tap` finds and counts elements as expected. It lets the phone do the matching, but vphone does not document how it answers when nothing fits.
+- Whether an app from a real `.ipa` installs and starts. The demo file contains no program.
+- Whether typing reaches the focused field, and whether pasting replaces the phone's clipboard.
+- A position in pixels that happens to lie inside the screen in points cannot be recognized as wrong.
 
 On vphone-windows:
 
