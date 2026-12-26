@@ -1,0 +1,451 @@
+"""What each tool does, without any MCP or connection detail."""
+
+from __future__ import annotations
+
+import json
+import os
+import plistlib
+import threading
+from collections import OrderedDict
+from pathlib import Path
+from typing import Any
+from xml.parsers.expat import ExpatError
+
+from . import PINNED_VPHONE_COMMIT, PINNED_VPHONE_VERSION, __version__, catalog
+from .errors import PhoneError
+from .guest_path import check_guest_path
+from .machines import ENV_ALLOWED, Machines
+from .phone import READ_ONLY_METHODS, Phone
+from .redact import MARK, redact, redact_text
+from .session import Session
+
+MAX_REPLY_CHARS = 60_000
+MAX_READ_BYTES = 16 << 20
+MAX_PULL_BYTES = 512 << 20
+MAX_IMAGE_BYTES = 5 << 20
+
+# The vphoned methods behind each tool, with the params it sends and the result fields it relies on.
+# The contract test checks all of this against the pinned catalog.
+TOOL_METHODS: dict[str, dict[str, tuple[tuple[str, ...], tuple[str, ...]]]] = {
+    "machine_status": {
+        "methods.list": ((), ("methods",)),
+        "device.info": (
+            (),
+            (
+                "model",
+                "ios_version",
+                "ios_build",
+                "device_name",
+                "jailbreak",
+                "lock",
+                "battery",
+                "screen",
+                "storage",
+                "uptime_seconds",
+            ),
+        ),
+    },
+    "screen_text (tree)": {
+        "ui.tree": (("max_elements", "visible_only", "clickable_only"), ("elements", "count", "truncated")),
+    },
+    "screen_text (ocr)": {"ui.ocr": (("min_confidence",), ("blocks", "count", "engine"))},
+    "apps_list": {
+        "apps.list": (("filter", "limit", "cursor"), ("apps", "total", "truncated", "next_cursor")),
+    },
+    "app_info": {"apps.info": (("bundle_id",), ("bundle_id", "name", "bundle_path"))},
+    "app_foreground": {"apps.foreground": ((), ("bundle_id", "name", "pid", "verified"))},
+    "files_list": {
+        "files.list": (("path", "limit", "cursor"), ("entries", "path", "total", "truncated", "next_cursor")),
+    },
+    "files_find": {
+        "files.find": (
+            ("root", "pattern", "limit", "cursor"),
+            ("matches", "root", "total", "truncated", "next_cursor"),
+        ),
+    },
+    "file_read": {"files.read": (("path", "binary", "limit"), ("size", "total"))},
+    "file_pull": {"files.read": (("path", "binary", "limit"), ("size", "total"))},
+    "logs_capture": {
+        "logs.syslog": (
+            ("seconds", "process", "level", "max_lines", "subsystem", "category", "message_contains"),
+            ("entries", "count", "seconds", "source", "truncated"),
+        ),
+    },
+    "crashes_list": {
+        "logs.crashes": (("bundle_id", "limit", "cursor"), ("crashes", "total", "truncated", "next_cursor")),
+    },
+    "method_search": {"methods.list": ((), ("methods",))},
+}
+
+
+def _pick(source: dict[str, Any], names: tuple[str, ...]) -> dict[str, Any]:
+    return {name: source[name] for name in names if name in source}
+
+
+def _rows(result: dict[str, Any], key: str) -> list[Any]:
+    rows = result.get(key)
+    return rows if isinstance(rows, list) else []
+
+
+def _fit(rows: list[Any], budget: int = MAX_REPLY_CHARS) -> list[Any]:
+    kept, used = [], 0
+    for row in rows:
+        used += len(json.dumps(row, ensure_ascii=False))
+        if used > budget:
+            break
+        kept.append(row)
+    return kept
+
+
+def _image_type(data: bytes) -> str | None:
+    if data.startswith(b"\xff\xd8\xff"):
+        return "jpeg"
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png"
+    return None
+
+
+def _jsonable(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {str(k): _jsonable(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_jsonable(v) for v in value]
+    if isinstance(value, bytes):
+        return f"<{len(value)} bytes>"
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    return str(value)
+
+
+class Tools:
+    def __init__(self, machines: Machines, session: Session) -> None:
+        self.machines = machines
+        self.session = session
+        self._texts: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
+        self._texts_lock = threading.Lock()
+
+    # MARK: Server and machines
+
+    def server_status(self) -> dict[str, Any]:
+        library = self.machines.library
+        return {
+            "server_version": __version__,
+            "read_only": True,
+            "pinned_vphone": {"version": PINNED_VPHONE_VERSION, "commit": PINNED_VPHONE_COMMIT},
+            "library": {"path": str(library), "exists": library.is_dir()},
+            "allowed_machines": list(self.machines.allowed),
+            "allowlist_setting": ENV_ALLOWED,
+            "session": {"id": self.session.id, "folder": str(self.session.folder)},
+        }
+
+    def machines_list(self) -> dict[str, Any]:
+        return self.machines.listing()
+
+    def machine_status(self, machine: str) -> dict[str, Any]:
+        phone = self.machines.phone(machine)
+        version = self.machines.bundle_version(machine)
+        status: dict[str, Any] = {
+            "machine": machine,
+            "connection": phone.driver.kind,
+            "vphone_version": version,
+            "matches_pinned_version": None if version is None else version == PINNED_VPHONE_VERSION,
+        }
+        try:
+            phone.ping()
+        except PhoneError as error:
+            return status | {"reachable": False, "problem": error.to_dict()}
+        status["reachable"] = True
+        try:
+            live = set(phone.methods(refresh=True))
+        except PhoneError as error:
+            status["methods"] = {"problem": error.to_dict()}
+        else:
+            known = set(catalog.pinned())
+            status["methods"] = {
+                "count": len(live),
+                "missing_compared_with_pinned": sorted(known - live),
+                "new_compared_with_pinned": sorted(live - known),
+            }
+            status["unsupported_tools"] = sorted(
+                tool for tool, methods in TOOL_METHODS.items() if not set(methods) <= live
+            )
+        try:
+            info = phone.call("device.info")
+        except PhoneError as error:
+            status["device"] = {"problem": error.to_dict()}
+        else:
+            status["device"] = redact(_pick(info, TOOL_METHODS["machine_status"]["device.info"][1]))
+        return status
+
+    def method_search(self, query: str, machine: str | None, limit: int) -> dict[str, Any]:
+        words = query.casefold().split()
+        pinned = catalog.pinned()
+        if machine is not None:
+            live = self.machines.phone(machine).methods()
+            rows = [
+                {
+                    "name": name,
+                    "description": row.get("description"),
+                    "force": row.get("force"),
+                    "params": [
+                        _pick(p, ("name", "type", "required")) for p in _rows(row, "params") if isinstance(p, dict)
+                    ],
+                }
+                for name, row in live.items()
+            ]
+            source = f"methods.list on {machine}"
+        else:
+            rows = [
+                {
+                    "name": m.name,
+                    "description": None,
+                    "force": m.force,
+                    "params": [{"name": p.name, "type": p.type, "required": p.required} for p in m.params],
+                }
+                for m in pinned.values()
+            ]
+            source = f"vphone {PINNED_VPHONE_VERSION} reference; pass machine to see what that phone offers"
+        for row in rows:
+            entry = pinned.get(row["name"])
+            row["changes_state"] = entry.is_mutating if entry else None
+            row["used_by_this_server"] = row["name"] in READ_ONLY_METHODS
+        found = [r for r in rows if all(w in f"{r['name']} {r['description'] or ''}".casefold() for w in words)]
+        found.sort(key=lambda r: r["name"])
+        return {"source": source, "total": len(found), "methods": _fit(redact(found[:limit]))}
+
+    # MARK: Screen
+
+    def screenshot(self, machine: str, full_resolution: bool) -> tuple[dict[str, Any], bytes | None, str | None]:
+        phone = self.machines.phone(machine)
+        path = self.session.new_file(machine, "screenshots", "screen.png")
+        capture = phone.screenshot(path)
+        artifact = self.session.record(path, machine=machine, tool="screenshot", source="screen")
+        image = capture.preview
+        note = None
+        if full_resolution or image is None or _image_type(image) is None:
+            image = path.read_bytes() if artifact["size"] <= MAX_IMAGE_BYTES else capture.preview
+            if artifact["size"] > MAX_IMAGE_BYTES:
+                note = "The full image is too large to attach. It is saved at the artifact path."
+        kind = _image_type(image) if image else None
+        meta = {
+            "machine": machine,
+            "width": capture.width,
+            "height": capture.height,
+            **(capture.details or {}),
+            "attached": "none" if kind is None else "preview" if image is capture.preview else "full",
+            "artifact": artifact,
+        }
+        if note:
+            meta["note"] = note
+        return meta, image if kind else None, kind
+
+    def screen_text(
+        self, machine: str, mode: str, max_elements: int, visible_only: bool, clickable_only: bool
+    ) -> dict[str, Any]:
+        phone = self.machines.phone(machine)
+        if mode == "ocr":
+            result = phone.call("ui.ocr", timeout=60)
+            rows, extra = _rows(result, "blocks"), _pick(result, ("count", "engine"))
+        else:
+            result = phone.call(
+                "ui.tree",
+                {
+                    "max_elements": max_elements,
+                    "visible_only": visible_only or None,
+                    "clickable_only": clickable_only or None,
+                },
+                timeout=60,
+            )
+            rows, extra = _rows(result, "elements"), _pick(result, ("count", "truncated", "foreground_after"))
+        clean = [self._element(row) for row in rows]
+        kept = _fit(clean)
+        return {
+            "machine": machine,
+            "mode": mode,
+            **redact(extra),
+            "items": kept,
+            "omitted_from_reply": len(clean) - len(kept),
+        }
+
+    @staticmethod
+    def _element(row: Any) -> Any:
+        if not isinstance(row, dict):
+            return redact(row)
+        clean = redact({k: v for k, v in row.items() if v not in (None, "")})
+        labels = " ".join(str(row.get(k, "")) for k in ("role", "label", "identifier", "placeholder")).casefold()
+        if "value" in clean and any(word in labels for word in ("secure", "password", "passcode")):
+            clean["value"] = MARK
+        return clean
+
+    # MARK: Apps
+
+    def apps_list(self, machine: str, filter: str, limit: int, cursor: str | None) -> dict[str, Any]:
+        result = self.machines.phone(machine).call(
+            "apps.list", {"filter": filter, "limit": limit, "cursor": cursor}, timeout=60
+        )
+        fields = ("bundle_id", "name", "version", "type", "state", "pid", "path")
+        apps = [_pick(app, fields) for app in _rows(result, "apps") if isinstance(app, dict)]
+        return self._page(machine, result, apps=apps)
+
+    def app_info(self, machine: str, bundle_id: str) -> dict[str, Any]:
+        return redact(self.machines.phone(machine).call("apps.info", {"bundle_id": bundle_id}))
+
+    def app_foreground(self, machine: str) -> dict[str, Any]:
+        return redact(self.machines.phone(machine).call("apps.foreground"))
+
+    # MARK: Files
+
+    def files_list(self, machine: str, path: str, limit: int, cursor: str | None) -> dict[str, Any]:
+        phone = self.machines.phone(machine)
+        clean = check_guest_path(path)
+        result = phone.call("files.list", {"path": clean, "limit": limit, "cursor": cursor}, timeout=60)
+        fields = ("name", "path", "type", "size", "perm", "mtime", "resolved_path")
+        entries = [_pick(e, fields) for e in _rows(result, "entries") if isinstance(e, dict)]
+        return self._page(machine, result, path=clean, entries=entries)
+
+    def files_find(self, machine: str, root: str, pattern: str, limit: int, cursor: str | None) -> dict[str, Any]:
+        phone = self.machines.phone(machine)
+        clean = check_guest_path(root)
+        result = phone.call(
+            "files.find", {"root": clean, "pattern": pattern, "limit": limit, "cursor": cursor}, timeout=120
+        )
+        return self._page(machine, result, root=clean, matches=_rows(result, "matches"))
+
+    def file_pull(self, machine: str, path: str) -> dict[str, Any]:
+        phone = self.machines.phone(machine)
+        clean = check_guest_path(path)
+        _, artifact = self._pull(phone, clean, MAX_PULL_BYTES, "file_pull")
+        return {
+            "machine": machine,
+            "path": clean,
+            "artifact": artifact,
+            "note": "The saved file is raw and may contain secrets. Do not print its contents.",
+        }
+
+    def file_read(self, machine: str, path: str, offset: int, max_chars: int) -> dict[str, Any]:
+        phone = self.machines.phone(machine)
+        clean = check_guest_path(path)
+        key = (machine, clean)
+        with self._texts_lock:
+            entry = self._texts.get(key) if offset else None
+        if entry is None:
+            local, artifact = self._pull(phone, clean, MAX_READ_BYTES, "file_read")
+            kind, text = self._to_text(local.read_bytes())
+            entry = {"kind": kind, "text": text, "artifact": artifact}
+            with self._texts_lock:
+                self._texts[key] = entry
+                self._texts.move_to_end(key)
+                while len(self._texts) > 4:
+                    self._texts.popitem(last=False)
+        head = {"machine": machine, "path": clean, "kind": entry["kind"], "artifact": entry["artifact"]}
+        text = entry["text"]
+        if text is None:
+            return head | {"content": None, "note": "Binary file. Only its size and hash are shown."}
+        end = offset + max_chars
+        return head | {
+            "content": text[offset:end],
+            "offset": offset,
+            "total_chars": len(text),
+            "next_offset": end if end < len(text) else None,
+        }
+
+    @staticmethod
+    def _to_text(data: bytes) -> tuple[str, str | None]:
+        """Redact the whole file before paging, so a secret split over two pages cannot slip through."""
+        if data.startswith(b"bplist00") or b"<plist" in data[:2048]:
+            try:
+                parsed = _jsonable(plistlib.loads(data))
+            except (
+                ValueError,
+                ExpatError,
+                OverflowError,
+                RecursionError,
+                AttributeError,
+                TypeError,
+                IndexError,
+            ):
+                parsed = None
+            if parsed is not None:
+                return "plist", json.dumps(redact(parsed), ensure_ascii=False, indent=1)
+        if b"\0" in data:
+            return "binary", None
+        try:
+            text = data.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            return "binary", None
+        if text.lstrip()[:1] in ("{", "["):
+            try:
+                return "json", json.dumps(redact(json.loads(text)), ensure_ascii=False, indent=1)
+            except (ValueError, RecursionError):
+                pass
+        return "text", redact_text(text)
+
+    def _pull(self, phone: Phone, path: str, limit: int, tool: str) -> tuple[Path, dict[str, Any]]:
+        probe = phone.call("files.read", {"path": path, "binary": True, "limit": 1})
+        size = probe.get("total", probe.get("size"))
+        if not isinstance(size, int):
+            raise PhoneError("bad_reply", "The phone did not report the file's size.")
+        if size > limit:
+            raise PhoneError(
+                "file_too_large",
+                f"The file is {size} bytes and this tool's limit is {limit}.",
+                hint="Use file_pull to save it on disk." if tool == "file_read" and size <= MAX_PULL_BYTES else None,
+            )
+        local = self.session.new_file(phone.name, "files", os.path.basename(path))
+        # The file can grow after the check, so the saved size counts too.
+        if phone.pull(path, local) > limit:
+            local.unlink()
+            raise PhoneError("file_too_large", "The file grew past the limit while it was copied.")
+        return local, self.session.record(local, machine=phone.name, tool=tool, source=path)
+
+    # MARK: Logs
+
+    def logs_capture(
+        self,
+        machine: str,
+        seconds: float,
+        process: str | None,
+        level: str | None,
+        max_lines: int,
+        subsystem: str | None,
+        category: str | None,
+        message_contains: str | None,
+    ) -> dict[str, Any]:
+        params = {
+            "seconds": seconds,
+            "process": process,
+            "level": level,
+            "max_lines": max_lines,
+            "subsystem": subsystem,
+            "category": category,
+            "message_contains": message_contains,
+        }
+        result = self.machines.phone(machine).call("logs.syslog", params, timeout=seconds + 30)
+        entries = _rows(result, "entries")
+        path = self.session.new_file(machine, "logs", "syslog.jsonl")
+        with path.open("w", encoding="utf-8", newline="\n") as stream:
+            path.chmod(0o600)
+            for entry in entries:
+                stream.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        artifact = self.session.record(path, machine=machine, tool="logs_capture", source="logs.syslog")
+        clean = redact(entries)
+        kept = _fit(clean)
+        return {
+            "machine": machine,
+            **redact(_pick(result, ("seconds", "source", "truncated"))),
+            "count": len(entries),
+            "entries": kept,
+            "omitted_from_reply": len(clean) - len(kept),
+            "artifact": artifact,
+        }
+
+    def crashes_list(self, machine: str, bundle_id: str | None, limit: int, cursor: str | None) -> dict[str, Any]:
+        result = self.machines.phone(machine).call(
+            "logs.crashes", {"bundle_id": bundle_id, "limit": limit, "cursor": cursor}, timeout=60
+        )
+        return self._page(machine, result, crashes=_rows(result, "crashes"))
+
+    @staticmethod
+    def _page(machine: str, result: dict[str, Any], **rows: Any) -> dict[str, Any]:
+        # The cursor is opaque and must come back unchanged, so it is not redacted.
+        return {"machine": machine, **redact(rows), **_pick(result, ("total", "truncated", "next_cursor"))}
