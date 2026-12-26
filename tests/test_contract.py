@@ -8,6 +8,7 @@ from importlib.resources import files
 import pytest
 
 from vphone_mcp import PINNED_VPHONE_VERSION, PINNED_WINDOWS_VPHONED_VERSION, catalog
+from vphone_mcp.appaudit.service import Audits
 from vphone_mcp.fake.guest import FakeGuest, make_ipa
 from vphone_mcp.fake.http_guest import FakeHttpGuest
 from vphone_mcp.http_driver import VphonedHttpDriver
@@ -112,6 +113,7 @@ def test_tools_send_only_declared_params(tools, control, guest: FakeGuest):
     tools.logs_capture("alpha", 1, "DemoNotes", "all", 5, "s", "c", "x")
     tools.crashes_list("alpha", "x", 1, "c0")
     tools.method_search("", "alpha", 5)
+    Audits(tools).app_collect("alpha", "com.example.demonotes")
     for gone in (True, False):
         tools.ui_wait("alpha", "New note", None, "control", "exact", gone, 0)
     control.ui_tap("alpha", "New note", None, "control", "exact", None)

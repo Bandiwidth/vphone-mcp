@@ -17,10 +17,15 @@ from mcp.client.stdio import stdio_client
 from vphone_mcp.machines import Config
 
 READ_TOOLS = {
+    "vphone_app_audit",
+    "vphone_app_collect",
     "vphone_app_foreground",
     "vphone_app_info",
     "vphone_apps_list",
+    "vphone_audit_status",
+    "vphone_audits_list",
     "vphone_crashes_list",
+    "vphone_database_read",
     "vphone_file_pull",
     "vphone_file_read",
     "vphone_files_find",
@@ -36,6 +41,8 @@ READ_TOOLS = {
     "vphone_task_status",
     "vphone_ui_wait",
 }
+# These write to the session folder on this computer and are always on.
+NOTES_TOOLS = {"vphone_coverage_set", "vphone_finding_record", "vphone_report_write"}
 CHANGE_TOOLS = {
     "vphone_app_install",
     "vphone_app_launch",
@@ -81,11 +88,13 @@ def with_server(args: list[str], check, env: dict[str, str] | None = None) -> No
 def test_demo_server(tmp_path: Path):
     async def check(session: ClientSession) -> None:
         listed = (await session.list_tools()).tools
-        assert {t.name for t in listed} == READ_TOOLS | CHANGE_TOOLS | DESTROY_TOOLS | SECRET_TOOLS
+        assert {t.name for t in listed} == READ_TOOLS | NOTES_TOOLS | CHANGE_TOOLS | DESTROY_TOOLS | SECRET_TOOLS
         assert {t.name for t in listed if t.annotations.readOnlyHint} == READ_TOOLS
         assert {t.name for t in listed if t.annotations.destructiveHint} == DESTROY_TOOLS
         assert all(t.description for t in listed)
-        assert all("Off unless" in t.description for t in listed if t.name not in READ_TOOLS)
+        always_on = READ_TOOLS | NOTES_TOOLS
+        assert all(("Off unless" in t.description) == (t.name not in always_on) for t in listed)
+        assert "corellium" not in "".join(t.model_dump_json() for t in listed).casefold()
 
         async def call(name: str, **arguments):
             result = await session.call_tool(name, arguments)
@@ -137,7 +146,7 @@ REQUIRED = {
 def test_everything_but_reading_is_off_by_default(tmp_path: Path):
     async def check(session: ClientSession) -> None:
         for tool in (await session.list_tools()).tools:
-            if tool.name in READ_TOOLS:
+            if tool.name in READ_TOOLS | NOTES_TOOLS:
                 continue
             arguments = {n: REQUIRED[n] for n in tool.inputSchema["required"] if n != "machine"}
             result = await session.call_tool(tool.name, arguments | {"machine": "demo-phone"})
@@ -151,6 +160,32 @@ async def call_on(session: ClientSession, machine: str, name: str, /, **argument
     result = await session.call_tool(f"vphone_{name}", arguments | {"machine": machine})
     assert not result.isError, result.content[0].text
     return json.loads(result.content[0].text)
+
+
+def test_an_app_can_be_audited_and_reported(tmp_path: Path):
+    """The plan's check: from the files on a phone to a finished report, with this server alone."""
+
+    async def check(session: ClientSession) -> None:
+        for machine in ("demo-phone", "demo-windows-phone"):
+            call = functools.partial(call_on, session, machine, bundle_id="com.example.demonotes")
+            assert (await call("app_collect"))["saved_files"] == 10
+            await call_on(session, machine, "logs_capture", seconds=0.1)
+            leads = (await call("app_audit"))["leads"]
+            lead = next(row["id"] for row in leads if "database" in row["title"])
+            finding = await call("finding_record", evidence=[lead], status="confirmed", steps=["Open the database"])
+            assert finding["missing"] == []
+            await call("coverage_set", control="MASVS-CODE-2", status="not_tested")
+            assert (await call("audit_status"))["findings_total"] == 1
+            files = (await call("report_write", summary="One confirmed problem."))["files"]
+            assert set(files) == {"markdown", "html", "sarif"}
+            for file in files.values():
+                text = Path(file["path"]).read_text(encoding="utf-8")
+                assert "The app stores secrets in a database" in text
+                assert "not-a-real" not in text and "corellium" not in text.casefold()
+        listed = json.loads((await session.call_tool("vphone_audits_list", {})).content[0].text)
+        assert {row["machine"] for row in listed["audits"]} == {"demo-phone", "demo-windows-phone"}
+
+    with_server(["-m", "vphone_mcp.fake.demo", "--data", str(tmp_path)], check)
 
 
 def test_an_app_can_be_installed_driven_and_removed(tmp_path: Path):

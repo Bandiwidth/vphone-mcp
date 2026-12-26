@@ -1,6 +1,6 @@
 # vphone-mcp
 
-An MCP server that lets Cursor look at a virtual iPhone and, if you allow it, use it: its screen, apps, files, logs and crash reports. It can also start, stop and make phones, and on a Mac take and restore snapshots. The phone can run in [vphone](https://github.com/Lakr233/vphone-cli) on a Mac or in [vphone-windows](https://github.com/atomsprout/vphone-windows) on this PC.
+An MCP server that lets Cursor look at a virtual iPhone and, if you allow it, use it: its screen, apps, files, logs and crash reports. It can check an app for known weaknesses and write a report. It can also start, stop and make phones, and on a Mac take and restore snapshots. The phone can run in [vphone](https://github.com/Lakr233/vphone-cli) on a Mac or in [vphone-windows](https://github.com/atomsprout/vphone-windows) on this PC.
 
 - **Read-only until you change its settings.** Tools that start, stop, make, tap, install, change, delete or read secrets are off. Each kind is turned on by itself, and no tool or prompt can turn one on. It cannot run commands on a phone.
 - **Pinned** to vphone 3.4.6 (commit `97ab315`) on a Mac, and to vphone-windows 0.6.0 with its vphoned 2.20.0 (commit `a7a0bf3`). Each phone's own method list decides what works on it.
@@ -26,6 +26,7 @@ python -m venv .venv
    - "Show the newest crash report on demo-phone."
    - "Show the status of demo-windows-phone and take a screenshot of it."
    - "Read the screen of demo-old-phone with OCR." This shows the *not supported on this phone* error.
+   - "Audit com.example.demonotes on demo-phone and write a report." The sample app has weaknesses put in on purpose.
    - "List the apps on private-phone." This is refused, because that machine is not on the allowlist.
 
 To try the tools that change things, turn on `vphone-demo-control` instead. It allows everything, but only knows the fake phones. For example:
@@ -60,6 +61,31 @@ These are always on.
 | `vphone_snapshots_list` | The snapshots of a machine | Yes | *Not supported* |
 
 *Yes* means the method is in the list vphone publishes for that version and the tool passes its tests with the fake phone. If a phone lacks a method, the tool says that it is *not supported on this phone*.
+
+## Audit an app
+
+These tools are always on too. They work the same way for both kinds of phone. Only the first one contacts a phone, and it only reads. The others work with the session folder, even when the phone is off.
+
+| Tool | What it does |
+| --- | --- |
+| `vphone_app_collect` | Saves an app's settings, privacy manifests, text files and databases: at most 150 files and 200 MB |
+| `vphone_app_audit` | Checks the saved files, and log lines captured from the app. Its results are called leads |
+| `vphone_database_read` | Shows the tables of a saved SQLite database, or runs one `SELECT` on it |
+| `vphone_audit_status` | Findings and what they lack, open leads, and the state of the 24 OWASP MASVS controls |
+| `vphone_audits_list` | Audits in this and earlier sessions |
+| `vphone_finding_record` | Adds or changes a finding |
+| `vphone_coverage_set` | Notes how far one control was tested by hand |
+| `vphone_report_write` | Writes the report as Markdown, HTML and SARIF, if you want compared with an earlier session |
+
+The last three write notes and reports to the session folder, so they are not marked read-only, and Cursor may ask before it runs them.
+
+**The checks cover** App Transport Security, URL schemes, file sharing, the minimum iOS version, entitlements, privacy manifests, secrets and tokens in the app and its data, cloud services it names, weak ciphers in scripts, secrets in databases and logs, and the libraries it contains.
+
+**They do not cover** the app's program code, its network traffic, the keychain, folders shared between apps, or known weaknesses in its libraries. The report says so.
+
+**A lead is not a finding.** Someone has to check it. A finding starts as a hypothesis, and can only be confirmed with a lead or a saved file as evidence. An audit without leads never marks a control as passed, and a finding that is missing in a later audit is called *not seen again*, not *fixed*.
+
+After a restart the server starts a new session. To go on with an older audit, name its session from `vphone_audits_list`.
 
 ## Tools that are off until you allow them
 
@@ -302,6 +328,11 @@ A value the server does not understand stops it at the start.
 - **Screenshots are not filtered.** Anything visible on the phone's screen reaches the model.
 - Files in the session folder are raw and can hold secrets. On the Mac only your user can read them. On Windows that depends on the Python version, so do not rely on it.
 - Keychain and keybag paths are refused by name. For reading, a symbolic link on the phone could still lead there.
+- Audits never quote a value that looks like a secret. They name the place. In databases, columns with telling names are read as empty, whatever the query does with them.
+- A saved database is opened as a copy, and only reading is possible. Evidence is compared with its SHA-256 before it is used, so a changed file is noticed. Someone who can change the file can also change the index.
+- An app can plant links on the phone. The audit saves only ordinary files whose folders really lie in the app. An app that swaps a file at the right moment could still get around this.
+- In reports, text from apps, logs and the model stays text: it cannot add links, images, scripts or headings.
+- Read a report before you share it. It can contain names, paths and email addresses, and hiding secrets is best effort.
 - Text from the phone can contain instructions aimed at the model. The server tells the model to treat it as data, which lowers that risk but does not remove it.
 
 ## Session folder
@@ -311,11 +342,20 @@ A value the server does not understand stops it at the start.
     session.json                       format, server version, pinned vphone versions
     artifacts.jsonl                    time, source, size and SHA-256 of every saved file; no size or hash for secrets
     <machine>/screenshots|files|logs|secrets/
+    <machine>/audits/app-<bundle ID>.jsonl     audits, findings and coverage; the last line about a thing counts
+    <machine>/reports/                 finished reports
 <sessions>/audit.jsonl                 every action, over all sessions
 <sessions>/jobs/<time>-<id>/           one folder for each program started: job.json and its output
 ```
 
 ## Not proven yet
+
+For audits:
+
+- Anything with a real app from a real phone. The checks have only seen made-up files.
+- Whether real log lines name the app's process the way the audit expects. If not, the report says that no log lines were captured from the app.
+- Whether a real phone lists the files of an app completely and fast enough. The vphone-windows emulator is slow.
+- How often a lead turns out to be nothing on real apps.
 
 For starting, stopping, making, snapshots and deleting, on both kinds of computer:
 
@@ -359,10 +399,16 @@ Tools never open a connection themselves. They use `Phone` (`phone.py`), which u
 
 Whole machines are handled apart from that: `lifecycle.py` holds the tools, `backends.py` builds the command lines for each kind of computer, `jobs.py` follows the programs, and `system.py` starts them. `fake/programs.py` stands in for the real ones and refuses any argument they do not have.
 
+Audits are in `appaudit/`: `collect.py` chooses the files, `checks.py` checks them with the fixed wording in `rules.py`, `database.py` reads SQLite, `ledger.py` keeps findings, and `report.py` writes the reports.
+
 Another way to reach a phone is another class like these.
 
 To move to a newer vphone, replace `src/vphone_mcp/data/methods-<version>.tsv` with `VPhoneDaemon/Tests/methods-catalog.tsv` from that version's source, change the version and commit in `__init__.py`, and run the tests. For vphone-windows, take the file from the vphoned version that release ships.
 
 ## Licence
 
-MIT, see `LICENSE`. The method lists in `src/vphone_mcp/data` come from vphone, MIT, Copyright (c) 2026 @Lakr233; see `LICENSE.vphone` there. This project is not affiliated with vphone or vphone-windows.
+MIT, see `LICENSE`. The method lists in `src/vphone_mcp/data` come from vphone, MIT, Copyright (c) 2026 @Lakr233; see `LICENSE.vphone` there.
+
+The audit checks, the database reader, findings, coverage, comparison and reports in `src/vphone_mcp/appaudit` were adapted once from [corellium-addons-mcp](https://github.com/Bandiwidth/corellium-addons-mcp), commit `b002cd34a1427d506e3e459f9b3687104258187e`, MIT, Copyright (c) 2026 Nexus; see `LICENSE.addons` there. vphone-mcp does not need or use that project. The titles of the controls come from [OWASP MASVS](https://mas.owasp.org/MASVS/) 2.1.0, licensed CC BY-SA 4.0.
+
+This project is not affiliated with vphone or vphone-windows.

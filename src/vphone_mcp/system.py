@@ -78,7 +78,7 @@ class System:
             return str(process.started) if process and process.is_current_user else None
         try:
             done = subprocess.run(  # noqa: S603
-                ["/bin/ps", "-o", "uid=,lstart=", "-p", str(int(pid))],
+                ["/bin/ps", "-o", "uid=,stat=,lstart=", "-p", str(int(pid))],
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 timeout=10,
@@ -87,8 +87,11 @@ class System:
             )
         except (OSError, subprocess.SubprocessError):
             return None
-        owner, _, started = done.stdout.decode("ascii", "replace").strip().partition(" ")
-        return started.strip() or None if owner == str(os.getuid()) else None
+        fields = done.stdout.decode("ascii", "replace").split()
+        # A process that ended is listed as a zombie until the program that started it asks for its result.
+        if len(fields) < 3 or fields[0] != str(os.getuid()) or fields[1].startswith("Z"):
+            return None
+        return " ".join(fields[2:])
 
     def signal_group(self, pid: int, *, force: bool) -> None:
         """Interrupt or end a program started by `spawn`, with everything it started in its group."""

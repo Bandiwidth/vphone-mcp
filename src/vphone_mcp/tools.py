@@ -4,12 +4,10 @@ from __future__ import annotations
 
 import json
 import os
-import plistlib
 import threading
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any
-from xml.parsers.expat import ExpatError
 
 from . import (
     PINNED_VPHONE_COMMIT,
@@ -20,6 +18,7 @@ from . import (
     __version__,
     catalog,
 )
+from .documents import read_document
 from .errors import PhoneError
 from .guest_path import check_guest_path
 from .machines import ENV_ALLOWED, ENV_WINDOWS, Machines
@@ -38,6 +37,12 @@ _SELECTOR = ("text", "identifier", "role", "match")
 # The vphoned methods behind each tool, with the params it sends and the result fields it relies on.
 # The contract test checks all of this against the pinned catalog.
 TOOL_METHODS: dict[str, dict[str, tuple[tuple[str, ...], tuple[str, ...]]]] = {
+    "app_collect": {
+        "apps.info": (("bundle_id",), ("bundle_id", "name", "bundle_path", "data_path", "version", "entitlements")),
+        "files.list": (("path", "limit", "cursor"), ("entries", "truncated", "next_cursor")),
+        "files.find": (("root", "pattern", "limit", "cursor"), ("matches", "truncated", "next_cursor")),
+        "files.read": (("path", "binary", "limit"), ("size", "total")),
+    },
     "machine_status": {
         "methods.list": ((), ("methods",)),
         "device.info": (
@@ -463,33 +468,14 @@ class Tools:
     @staticmethod
     def _to_text(data: bytes) -> tuple[str, str | None]:
         """Redact the whole file before paging, so a secret split over two pages cannot slip through."""
-        if data.startswith(b"bplist00") or b"<plist" in data[:2048]:
+        kind, value = read_document(data)
+        if kind in ("plist", "json"):
             try:
-                parsed = _jsonable(plistlib.loads(data))
-            except (
-                ValueError,
-                ExpatError,
-                OverflowError,
-                RecursionError,
-                AttributeError,
-                TypeError,
-                IndexError,
-            ):
-                parsed = None
-            if parsed is not None:
-                return "plist", json.dumps(redact(parsed), ensure_ascii=False, indent=1)
-        if b"\0" in data:
-            return "binary", None
-        try:
-            text = data.decode("utf-8-sig")
-        except UnicodeDecodeError:
-            return "binary", None
-        if text.lstrip()[:1] in ("{", "["):
-            try:
-                return "json", json.dumps(redact(json.loads(text)), ensure_ascii=False, indent=1)
+                return kind, json.dumps(redact(_jsonable(value)), ensure_ascii=False, indent=1)
             except (ValueError, RecursionError):
-                pass
-        return "text", redact_text(text)
+                # Nested too deeply to show as a value.
+                kind, value = read_document(data, structured=False)
+        return kind, None if value is None else redact_text(value)
 
     def _pull(self, phone: Phone, path: str, limit: int, tool: str) -> tuple[Path, dict[str, Any]]:
         probe = phone.call("files.read", {"path": path, "binary": True, "limit": 1})

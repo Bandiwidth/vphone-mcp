@@ -4,12 +4,12 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vphone-mcp"
-version = "0.4.0"
+version = "0.5.0"
 description = "MCP server for vphone virtual iPhones, read-only by default"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
-license-files = ["LICENSE", "src/vphone_mcp/data/LICENSE.vphone"]
+license-files = ["LICENSE", "src/vphone_mcp/data/LICENSE.vphone", "src/vphone_mcp/appaudit/LICENSE.addons"]
 dependencies = ["mcp>=1.12,<2", "anyio>=4.5"]
 
 [project.optional-dependencies]
@@ -23,7 +23,7 @@ vphone-mcp-demo = "vphone_mcp.fake.demo:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-vphone_mcp = ["data/*"]
+vphone_mcp = ["data/*", "appaudit/LICENSE.addons"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

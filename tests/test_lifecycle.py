@@ -591,6 +591,22 @@ def test_the_real_facts(tmp_path: Path):
         assert system.free_memory() > GIB // 10
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no such state")
+def test_an_ended_process_is_not_taken_for_a_running_one():
+    process = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE)
+    try:
+        assert System().identity(process.pid)
+        process.stdin.close()
+        # Until this test asks for its result, the system still lists the process, as a zombie.
+        deadline = time.monotonic() + 20
+        while System().identity(process.pid) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert System().identity(process.pid) is None
+    finally:
+        process.kill()
+        process.wait()
+
+
 # MARK: Snapshots and deleting
 
 
