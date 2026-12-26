@@ -262,6 +262,7 @@ class FakeGuest:
         self.links: dict[str, str] = {}
         self.apps = _apps()
         self.foreground = "com.example.demonotes"
+        self.starting = False
         self.elements = _elements()
         self.screen = {"width": 393.0, "height": 852.0, "scale": 3.0, "locked": False, "screen_off": False}
         self.clipboard = "not-a-real-clipboard-secret"
@@ -490,6 +491,10 @@ class FakeGuest:
         raise GuestRefusal("not_found", f"No app with bundle id {bundle_id}")
 
     def _apps_foreground(self, _: dict[str, Any]) -> dict[str, Any]:
+        if self.starting:
+            # As a real phone answered while it still showed the Apple logo.
+            home = {"bundle_id": "com.apple.springboard", "name": "Home Screen", "pid": 0}
+            return home | {"source": "unavailable", "verified": False}
         app = self._app(self.foreground)
         return {
             "bundle_id": app["bundle_id"],

@@ -6,6 +6,7 @@ import json
 import os
 import socket
 import sys
+import time
 from collections.abc import Callable
 from pathlib import Path
 
@@ -16,6 +17,7 @@ from vphone_mcp.errors import PhoneError
 from vphone_mcp.fake.http_guest import FAKE_ECID, FakeHttpGuest
 from vphone_mcp.http_driver import VphonedHttpDriver, connect_loopback, require_loopback
 from vphone_mcp.machines import Config, Machines
+from vphone_mcp.permissions import Permissions
 from vphone_mcp.phone import Phone
 
 PORT = 4456
@@ -344,6 +346,22 @@ def test_slow_phone_times_out(make_driver, guest: FakeHttpGuest, tmp_path: Path,
     driver.ping()
     guest.faults.append(fault)
     fails("timeout", driver.rpc, "apps.foreground", {}, timeout=0.3)
+
+
+def test_a_slow_first_check_takes_no_time_from_the_request(make_driver, guest: FakeHttpGuest):
+    guest.overrides["device.info"] = lambda _: time.sleep(0.6) or {"udid": guest.udid}
+    assert make_driver().rpc("apps.foreground", {}, timeout=0.4)["name"] == "Demo Notes"
+
+
+def test_an_action_is_not_sent_when_the_check_takes_too_long(make_driver, guest: FakeHttpGuest):
+    driver = make_driver()
+    driver.CHECK_SECONDS = 0.3
+    guest.method_faults["device.info"] = "hang"
+    phone = Phone("test", driver, Permissions(change=True))
+    phone._methods, phone._methods_at = {"input.tap": {}}, time.monotonic()
+    error = fails("check_timeout", phone.act, "input.tap", {"x": 1, "y": 1})
+    assert "not sent" in error.message and "still be starting" in error.hint
+    assert [r["method"] for r in guest.requests] == ["device.info"]
 
 
 REPLIES = {

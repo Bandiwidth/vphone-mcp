@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from . import PINNED_VPHONE_VERSION
-from .driver import Capture, dropped, guest_refusal, not_connected, reply_too_large
+from .driver import PATIENCE, Capture, dropped, guest_refusal, not_connected, reply_too_large, timed_out
 from .errors import PhoneError
 
 MAX_REQUEST_BYTES = 1 << 20
@@ -99,7 +99,7 @@ class VphoneSocketDriver:
         self._max_reply_bytes = max_reply_bytes
 
     def ping(self) -> None:
-        self._request({"t": "ping"}, timeout=15)
+        self._request({"t": "ping"}, timeout=PATIENCE)
 
     def rpc(self, method: str, params: dict[str, Any], *, timeout: float) -> dict[str, Any]:
         reply = self._request({"t": "rpc", "method": method, "params": params}, timeout=timeout)
@@ -109,7 +109,7 @@ class VphoneSocketDriver:
         return result
 
     def screenshot(self, destination: Path) -> Capture:
-        reply = self._request({"t": "screenshot", "path": str(destination), "format": "png"}, timeout=30)
+        reply = self._request({"t": "screenshot", "path": str(destination), "format": "png"}, timeout=PATIENCE)
         self._require_file(destination)
         result = reply.get("result") if isinstance(reply.get("result"), dict) else {}
         screen = result.get("screen") if isinstance(result.get("screen"), dict) else {}
@@ -135,7 +135,7 @@ class VphoneSocketDriver:
     def network(self, mode: str | None) -> dict[str, Any]:
         if mode not in _NETWORK_MODES:
             raise PhoneError("refused", f"This server does not switch a phone's network to {mode!r}.")
-        result = self._request({"t": "network"} | ({"mode": mode} if mode else {}), timeout=60).get("result")
+        result = self._request({"t": "network"} | ({"mode": mode} if mode else {}), timeout=PATIENCE).get("result")
         if not isinstance(result, dict) or not isinstance(result.get("mode"), str):
             raise PhoneError("bad_reply", "vphone did not report the phone's network.")
         return result
@@ -157,7 +157,7 @@ class VphoneSocketDriver:
                 connection.sendall(line)
                 raw = self._read_line(connection, deadline)
         except TimeoutError:
-            raise PhoneError("timeout", f"The phone did not answer within {timeout:g} seconds.") from None
+            raise timed_out(timeout) from None
         except OSError:
             raise dropped() from None
         return _check(raw)

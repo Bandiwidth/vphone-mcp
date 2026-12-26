@@ -82,7 +82,7 @@ class Walker:
         cursor = None
         for _ in range(_MAX_FOLDER_PAGES):
             try:
-                page = self.phone.call("files.list", {"path": folder, "limit": _PAGE, "cursor": cursor}, timeout=60)
+                page = self.phone.call("files.list", {"path": folder, "limit": _PAGE, "cursor": cursor})
             except PhoneError as error:
                 if error.code == "phone_not_found":
                     return None

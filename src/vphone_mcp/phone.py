@@ -8,7 +8,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, TypeVar
 
-from .driver import Capture, PhoneDriver
+from .driver import PATIENCE, Capture, PhoneDriver
 from .errors import PhoneError, not_supported
 from .permissions import ACTION_METHODS, CHANGE, DESTROY, FORCED_CHANGES, Permissions
 
@@ -39,7 +39,9 @@ _CONNECT_ATTEMPTS = 5
 _DROP_ATTEMPTS = 2
 _METHODS_TTL = 300.0
 # After these, nobody can tell whether the phone carried out the request.
-_UNCERTAIN = frozenset({"connection_dropped", "timeout", "not_connected", "bad_reply", "reply_too_large"})
+_UNCERTAIN = frozenset(
+    {"connection_dropped", "timeout", "not_connected", "bad_reply", "reply_too_large", "phone_timeout"}
+)
 
 
 class Phone:
@@ -73,7 +75,7 @@ class Phone:
         with self._lock:
             if self._methods is None or refresh or time.monotonic() - self._methods_at > _METHODS_TTL:
                 self._methods = None
-                rows = self._retry(lambda: self.driver.rpc("methods.list", {}, timeout=30)).get("methods")
+                rows = self._retry(lambda: self.driver.rpc("methods.list", {}, timeout=PATIENCE)).get("methods")
                 if not isinstance(rows, list):
                     raise PhoneError("bad_reply", "The phone's method list is not a list.")
                 self._methods = {
@@ -82,7 +84,7 @@ class Phone:
                 self._methods_at = time.monotonic()
             return self._methods
 
-    def call(self, method: str, params: dict[str, Any] | None = None, *, timeout: float = 30) -> dict[str, Any]:
+    def call(self, method: str, params: dict[str, Any] | None = None, *, timeout: float = PATIENCE) -> dict[str, Any]:
         params = {k: v for k, v in (params or {}).items() if v is not None}
         if method not in READ_ONLY_METHODS:
             raise PhoneError("refused", f"{method} is not one of this server's read-only methods.")
@@ -103,7 +105,7 @@ class Phone:
         self._permissions.require(permission)
         self._require(method, params, action=True)
 
-    def act(self, method: str, params: dict[str, Any] | None = None, *, timeout: float = 30) -> dict[str, Any]:
+    def act(self, method: str, params: dict[str, Any] | None = None, *, timeout: float = PATIENCE) -> dict[str, Any]:
         """Send a method that changes the phone or reads a secret. A change is sent once and never repeated."""
         params = {k: v for k, v in (params or {}).items() if v is not None}
         self.check_action(method, params)
@@ -136,8 +138,10 @@ class Phone:
                 raise
             raise PhoneError(
                 "outcome_unknown",
-                "The phone did not confirm the action. It may or may not have happened, so it was not repeated.",
-                hint="Look at the phone first, for example with a screenshot, before you decide to do it again.",
+                f"{error.message if error.code == 'timeout' else 'The phone did not confirm the action.'} "
+                "The action may or may not have happened, so it was not repeated.",
+                hint="Look at the phone first, for example with a screenshot, before you decide to do it again. "
+                "A slow phone may still be working on it.",
                 details={"cause": error.code},
             ) from None
 

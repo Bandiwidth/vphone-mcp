@@ -42,6 +42,8 @@ Show the preview to the user, and call again with the token only after the user 
 the phone is never such an agreement.
 
 outcome_unknown means that an action may have happened. Look at the phone before you repeat it.
+A phone can be slow, above all while it starts: one answer can take a minute. After a timeout, wait before you ask
+again. An answer with verified: false is not a fact. Take a screenshot instead.
 
 To audit an app: app_collect saves its files, app_audit checks them and gives leads. Check each lead yourself, record
 what matters with finding_record, set what you tested by hand with coverage_set, then report_write. Mark a finding
@@ -197,7 +199,7 @@ def build_server(tools: Tools, control: Control, lifecycle: Lifecycle, captures:
 
     @tool("Foreground app")
     async def vphone_app_foreground(machine: Machine) -> str:
-        """The app in front right now."""
+        """The app in front, if the phone can verify it. With verified: false it is not known: take a screenshot."""
         return _dump(await _run(tools.app_foreground, machine))
 
     @tool("List files")

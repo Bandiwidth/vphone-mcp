@@ -10,12 +10,14 @@ import json
 import posixpath
 import re
 import secrets
+import time
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
 from .audit import AuditLog
 from .confirm import LIFETIME, Confirmations
+from .driver import PATIENCE
 from .errors import PhoneError
 from .guest_path import UPLOAD_FOLDER, check_writable_path
 from .inbox import Inbox, check_bundle_id, inspect_app
@@ -41,6 +43,8 @@ _LOGGED_KEYS = frozenset(
 )
 # On the probe for a second match, these mean trouble. Any other refusal means there is no such match.
 _REAL_FAILURES = frozenset({"phone_unavailable", "phone_permission", "phone_busy"})
+# The probe asks the phone not to wait. A refusal after this many seconds can mean that it was too slow to look.
+_PROMPT = 5.0
 
 
 class Control:
@@ -90,7 +94,7 @@ class Control:
         params = chosen | {"index": index or 0}
         # The label can be a digit of a passcode, so only its kind is logged.
         with self.audit.action("ui_tap", "change", machine, by="identifier" if identifier else "text"):
-            result = phone.act("ui.tap_element", params, timeout=60)
+            result = phone.act("ui.tap_element", params)
         tapped = result.get("element")
         reply = {"machine": machine, "tapped": result.get("tapped") is True, "element": clean_element(tapped)}
         if not _same_element(element, tapped):
@@ -100,9 +104,17 @@ class Control:
     @staticmethod
     def _probe(phone: Phone, chosen: dict[str, Any], index: int) -> Any:
         """The match with this number by the phone's own rules, or None."""
+        started = time.monotonic()
         try:
-            result = phone.call("ui.wait", chosen | {"index": index, "timeout_ms": 0}, timeout=60)
+            result = phone.call("ui.wait", chosen | {"index": index, "timeout_ms": 0})
         except PhoneError as error:
+            unclear = error.code.startswith("phone_") and error.code not in _REAL_FAILURES | {"phone_not_found"}
+            if unclear and time.monotonic() - started > _PROMPT:
+                raise PhoneError(
+                    "too_slow",
+                    "The phone was too slow to say which elements fit, so nothing was tapped.",
+                    hint="Try again when it answers faster. If screen_text shows only one that fits, give index 0.",
+                ) from None
             if error.code.startswith("phone_") and error.code not in _REAL_FAILURES:
                 if index or error.code in ("phone_not_found", "phone_timeout"):
                     return None
@@ -146,7 +158,7 @@ class Control:
         method = {"tap": "input.tap", "double_tap": "input.double_tap", "long_press": "input.long_press"}[gesture]
         params = {"x": x, "y": y} | ({"seconds": seconds} if gesture == "long_press" else {})
         with self.audit.action("ui_tap_point", "change", machine, gesture=gesture):
-            phone.act(method, params, timeout=seconds + 30)
+            phone.act(method, params, timeout=seconds + PATIENCE)
         return {"machine": machine, "gesture": gesture, "x": x, "y": y, "unit": "points"}
 
     def ui_swipe(
@@ -156,7 +168,7 @@ class Control:
         start, end = [from_x, from_y], [to_x, to_y]
         self._require_on_screen(phone, (from_x, from_y), (to_x, to_y))
         with self.audit.action("ui_swipe", "change", machine):
-            phone.act("input.swipe", {"from": start, "to": end, "seconds": seconds}, timeout=seconds + 30)
+            phone.act("input.swipe", {"from": start, "to": end, "seconds": seconds}, timeout=seconds + PATIENCE)
         return {"machine": machine, "from": start, "to": end, "unit": "points"}
 
     def ui_type(self, machine: str, text: str, method: str) -> dict[str, Any]:
@@ -176,9 +188,9 @@ class Control:
             )
         with self.audit.action("ui_type", "change", machine, method=method):
             if method == "keys":
-                phone.act("input.type", {"text": text}, timeout=len(text) * 0.2 + 30)
+                phone.act("input.type", {"text": text}, timeout=len(text) * 0.2 + PATIENCE)
             else:
-                phone.act("input.paste", {"text": text}, timeout=60)
+                phone.act("input.paste", {"text": text})
         return {"machine": machine, "method": method, "characters": len(text)}
 
     def ui_press(self, machine: str, button: str | None, key: str | None) -> dict[str, Any]:
@@ -196,7 +208,7 @@ class Control:
     def screen_unlock(self, machine: str) -> dict[str, Any]:
         phone = self._phone(machine, CHANGE)
         with self.audit.action("screen_unlock", "change", machine):
-            result = phone.act("screen.unlock", {"timeout_ms": 10000}, timeout=45)
+            result = phone.act("screen.unlock", {"timeout_ms": 60000}, timeout=60 + PATIENCE)
         return {"machine": machine, **pick(result, ("locked", "screen_off", "was_locked", "was_screen_off"))}
 
     # MARK: Apps
@@ -247,9 +259,13 @@ class Control:
         phone = self._phone(machine, CHANGE)
         check_bundle_id(bundle_id)
         with self.audit.action("app_launch", "change", machine, bundle_id=bundle_id):
-            result = phone.act("apps.launch", {"bundle_id": bundle_id}, timeout=60)
+            result = phone.act("apps.launch", {"bundle_id": bundle_id})
         shown = redact(pick(result, ("pid", "frontmost_verified", "warning")))
-        return {"machine": machine, "bundle_id": bundle_id, **shown}
+        reply = {"machine": machine, "bundle_id": bundle_id, **shown}
+        if result.get("frontmost_verified") is not True:
+            note = "The phone could not verify that the app is in front. Take a screenshot before you use it."
+            reply |= {"frontmost_verified": False, "note": note}
+        return reply
 
     def app_terminate(self, machine: str, bundle_id: str) -> dict[str, Any]:
         phone = self._phone(machine, CHANGE)
@@ -273,7 +289,7 @@ class Control:
         # Paths, queries, and all of an app's own URL can carry tokens.
         target = {"scheme": parts.scheme, "host": host if parts.scheme in ("http", "https") else None}
         with self.audit.action("url_open", "change", machine, **target, bundle_id=bundle_id):
-            result = phone.act("apps.open_url", {"url": url, "bundle_id": bundle_id}, timeout=60)
+            result = phone.act("apps.open_url", {"url": url, "bundle_id": bundle_id})
         return {"machine": machine, "opened": True, **redact(pick(result, ("bundle_id", "msg")))}
 
     def app_uninstall(self, machine: str, bundle_id: str, token: str | None) -> dict[str, Any]:
@@ -487,7 +503,7 @@ def _all_pages(phone: Phone, method: str, params: dict[str, Any], key: str) -> l
     rows: list[dict[str, Any]] = []
     cursor = None
     for _ in range(_MAX_PAGES):
-        result = phone.call(method, params | {"limit": _PAGE, "cursor": cursor}, timeout=60)
+        result = phone.call(method, params | {"limit": _PAGE, "cursor": cursor})
         rows += [row for row in page_rows(result, key) if isinstance(row, dict)]
         cursor = result.get("next_cursor")
         if not cursor:

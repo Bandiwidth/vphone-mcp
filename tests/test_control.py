@@ -366,6 +366,63 @@ def refuse(code: str):
     raise GuestRefusal(code, "no")
 
 
+@pytest.mark.parametrize("first", [True, False], ids=["first match", "second match"])
+def test_a_slow_phone_cannot_hide_a_second_match(control: Control, guest: FakeGuest, monkeypatch, first: bool):
+    clock = [0.0]
+    monkeypatch.setattr("vphone_mcp.control.time.monotonic", lambda: clock[0])
+
+    def wait(params):
+        if params["index"] == 0 and not first:
+            return FakeGuest._ui_wait(guest, params)
+        clock[0] += 12
+        return refuse("timeout")
+
+    guest.overrides["ui.wait"] = wait
+    error = fails("too_slow", control.ui_tap, "alpha", "New note", None, "control", "exact", None)
+    assert "nothing was tapped" in error.message and guest.touches == []
+
+    def unavailable(_):
+        clock[0] += 12
+        return refuse("unavailable")
+
+    guest.overrides["ui.wait"] = unavailable
+    fails("phone_unavailable", control.ui_tap, "alpha", "New note", None, "control", "exact", None)
+
+
+@pytest.mark.parametrize("name", CHANGES)
+def test_an_action_the_phone_gave_up_on_is_uncertain_and_sent_once(control: Control, guest: FakeGuest, name: str):
+    method = METHODS[name]
+    if method == "push":
+        pytest.skip("no method of the phone")
+    guest.overrides[method] = lambda _: refuse("timeout")
+    error = fails("outcome_unknown", CHANGES[name], control, "alpha")
+    assert "not repeated" in error.message and error.details["cause"] == "phone_timeout"
+    assert [r.get("method") for r in guest.requests].count(method) == 1
+
+
+def test_an_unverified_app_in_front_is_not_given_as_a_fact(tools: Tools, control: Control, guest: FakeGuest):
+    assert tools.app_foreground("alpha")["bundle_id"] == NOTES
+    guest.starting = True
+    answer = tools.app_foreground("alpha")
+    assert set(answer) == {"verified", "unverified_answer", "warning"} and answer["verified"] is False
+    assert answer["unverified_answer"]["source"] == "unavailable" and "screenshot" in answer["warning"]
+
+    guest.overrides["apps.foreground"] = lambda _: {"bundle_id": NOTES, "verified": "yes"}
+    assert tools.app_foreground("alpha")["verified"] is False
+    guest.overrides["ui.tree"] = lambda _: {"elements": [], "count": 0, "foreground_after": {"verified": False}}
+    assert "warning" in tools.screen_text("alpha", "tree", 5, False, False)["foreground_after"]
+    guest.overrides["apps.launch"] = lambda _: {"pid": 5}
+    launched = control.app_launch("alpha", NOTES)
+    assert launched["frontmost_verified"] is False and "screenshot" in launched["note"]
+
+
+@pytest.mark.parametrize("name", CHANGES)
+def test_no_action_depends_on_the_app_in_front(control: Control, guest: FakeGuest, name: str):
+    guest.starting = True
+    CHANGES[name](control, "alpha")
+    assert "apps.foreground" not in [r.get("method") for r in guest.requests]
+
+
 def test_a_real_failure_while_looking_stops_the_tap(control: Control, guest: FakeGuest):
     guest.overrides["ui.wait"] = lambda p: FakeGuest._ui_wait(guest, p) if p["index"] == 0 else refuse("unavailable")
     fails("phone_unavailable", control.ui_tap, "alpha", "New note", None, "control", "exact", None)

@@ -19,6 +19,7 @@ from . import (
     catalog,
 )
 from .documents import read_document
+from .driver import PATIENCE
 from .errors import PhoneError
 from .guest_path import check_guest_path
 from .machines import ENV_ALLOWED, ENV_WINDOWS, Machines
@@ -69,7 +70,7 @@ TOOL_METHODS: dict[str, dict[str, tuple[tuple[str, ...], tuple[str, ...]]]] = {
         "apps.list": (("filter", "limit", "cursor"), ("apps", "total", "truncated", "next_cursor")),
     },
     "app_info": {"apps.info": (("bundle_id",), ("bundle_id", "name", "bundle_path"))},
-    "app_foreground": {"apps.foreground": ((), ("bundle_id", "name", "pid", "verified"))},
+    "app_foreground": {"apps.foreground": ((), ("bundle_id", "name", "pid", "source", "verified"))},
     "files_list": {
         "files.list": (("path", "limit", "cursor"), ("entries", "path", "total", "truncated", "next_cursor")),
     },
@@ -183,6 +184,18 @@ def clean_element(row: Any) -> Any:
     if "value" in clean and any(word in labels for word in ("secure", "password", "passcode")):
         clean["value"] = MARK
     return clean
+
+
+def in_front(row: Any) -> dict[str, Any]:
+    """The phone's answer about the app in front. One it did not verify is set apart, so nobody takes it as a fact."""
+    if isinstance(row, dict) and row.get("verified") is True:
+        return row
+    return {
+        "verified": False,
+        "unverified_answer": row,
+        "warning": "The phone could not verify which app is in front, so this is not known. While it starts, it names "
+        "the Home Screen even if that is not shown yet. Take a screenshot.",
+    }
 
 
 def selector(text: str | None, identifier: str | None, role: str, match: str) -> dict[str, Any]:
@@ -350,7 +363,7 @@ class Tools:
     ) -> dict[str, Any]:
         phone = self.machines.phone(machine)
         if mode == "ocr":
-            result = phone.call("ui.ocr", timeout=60)
+            result = phone.call("ui.ocr")
             rows, extra = page_rows(result, "blocks"), pick(result, ("count", "engine"))
         else:
             result = phone.call(
@@ -360,9 +373,10 @@ class Tools:
                     "visible_only": visible_only or None,
                     "clickable_only": clickable_only or None,
                 },
-                timeout=60,
             )
             rows, extra = page_rows(result, "elements"), pick(result, ("count", "truncated", "foreground_after"))
+            if "foreground_after" in extra:
+                extra["foreground_after"] = in_front(extra["foreground_after"])
         clean = [clean_element(row) for row in rows]
         kept = fit(clean)
         return {
@@ -387,7 +401,7 @@ class Tools:
         params = selector(text, identifier, role, match) | {"timeout_ms": round(seconds * 1000)}
         method = "ui.wait_gone" if gone else "ui.wait"
         try:
-            result = phone.call(method, params, timeout=seconds + 60)
+            result = phone.call(method, params, timeout=seconds + PATIENCE)
         except PhoneError as error:
             if error.code not in ("phone_not_found", "phone_timeout"):
                 raise
@@ -404,9 +418,7 @@ class Tools:
     # MARK: Apps
 
     def apps_list(self, machine: str, filter: str, limit: int, cursor: str | None) -> dict[str, Any]:
-        result = self.machines.phone(machine).call(
-            "apps.list", {"filter": filter, "limit": limit, "cursor": cursor}, timeout=60
-        )
+        result = self.machines.phone(machine).call("apps.list", {"filter": filter, "limit": limit, "cursor": cursor})
         fields = ("bundle_id", "name", "version", "type", "state", "pid", "path")
         apps = [pick(app, fields) for app in page_rows(result, "apps") if isinstance(app, dict)]
         return self._page(machine, result, apps=apps)
@@ -415,14 +427,14 @@ class Tools:
         return redact(self.machines.phone(machine).call("apps.info", {"bundle_id": bundle_id}))
 
     def app_foreground(self, machine: str) -> dict[str, Any]:
-        return redact(self.machines.phone(machine).call("apps.foreground"))
+        return redact(in_front(self.machines.phone(machine).call("apps.foreground")))
 
     # MARK: Files
 
     def files_list(self, machine: str, path: str, limit: int, cursor: str | None) -> dict[str, Any]:
         phone = self.machines.phone(machine)
         clean = check_guest_path(path)
-        result = phone.call("files.list", {"path": clean, "limit": limit, "cursor": cursor}, timeout=60)
+        result = phone.call("files.list", {"path": clean, "limit": limit, "cursor": cursor})
         fields = ("name", "path", "type", "size", "perm", "mtime", "resolved_path")
         entries = [pick(e, fields) for e in page_rows(result, "entries") if isinstance(e, dict)]
         return self._page(machine, result, path=clean, entries=entries)
@@ -525,7 +537,7 @@ class Tools:
             "category": category,
             "message_contains": message_contains,
         }
-        result = self.machines.phone(machine).call("logs.syslog", params, timeout=seconds + 30)
+        result = self.machines.phone(machine).call("logs.syslog", params, timeout=seconds + PATIENCE)
         entries = page_rows(result, "entries")
         path = self.session.new_file(machine, "logs", "syslog.jsonl")
         with path.open("w", encoding="utf-8", newline="\n") as stream:
@@ -546,7 +558,7 @@ class Tools:
 
     def crashes_list(self, machine: str, bundle_id: str | None, limit: int, cursor: str | None) -> dict[str, Any]:
         result = self.machines.phone(machine).call(
-            "logs.crashes", {"bundle_id": bundle_id, "limit": limit, "cursor": cursor}, timeout=60
+            "logs.crashes", {"bundle_id": bundle_id, "limit": limit, "cursor": cursor}
         )
         return self._page(machine, result, crashes=page_rows(result, "crashes"))
 

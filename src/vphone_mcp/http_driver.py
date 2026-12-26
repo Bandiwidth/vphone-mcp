@@ -22,7 +22,7 @@ from typing import Any, BinaryIO
 from urllib.parse import quote
 
 from . import PINNED_WINDOWS_VPHONED_VERSION
-from .driver import Capture, MethodUse, dropped, guest_refusal, not_connected, reply_too_large
+from .driver import PATIENCE, Capture, MethodUse, dropped, guest_refusal, not_connected, reply_too_large, timed_out
 from .errors import PhoneError
 
 LOOPBACK = "127.0.0.1"
@@ -97,6 +97,8 @@ class VphonedHttpDriver:
         }
     }
     lacks = ("capture_start", "capture_stop")
+    # For the connection and the check which phone it is, apart from the time for the request itself.
+    CHECK_SECONDS = PATIENCE
 
     def __init__(
         self,
@@ -121,16 +123,16 @@ class VphonedHttpDriver:
     # MARK: Driver interface
 
     def ping(self) -> None:
-        with _deadline(15) as deadline, self._open(deadline) as connection:
+        with self._ready(PATIENCE) as (connection, deadline):
             self._json(connection, "GET", "/v1/health", None, deadline)
 
     def rpc(self, method: str, params: dict[str, Any], *, timeout: float) -> dict[str, Any]:
         body = _rpc_body(method, params)
-        with _deadline(timeout) as deadline, self._open(deadline) as connection:
+        with self._ready(timeout) as (connection, deadline):
             return self._rpc(connection, method, body, deadline)
 
     def screenshot(self, destination: Path) -> Capture:
-        result = self.rpc("screen.screenshot", {}, timeout=60)
+        result = self.rpc("screen.screenshot", {}, timeout=PATIENCE)
         try:
             image = base64.b64decode(result.get("data"), validate=True)
         except (binascii.Error, ValueError, TypeError):
@@ -145,7 +147,7 @@ class VphonedHttpDriver:
     def pull(self, guest_path: str, destination: Path) -> int:
         target = f"/v1/files/content?path={quote(guest_path, safe='')}"
         partial = destination.with_name(destination.name + ".part")
-        with _deadline(300) as deadline, self._open(deadline) as connection:
+        with self._ready(300) as (connection, deadline):
             status, length, reader = self._exchange(connection, "GET", target, None, deadline)
             if status != 200:
                 raise self._refusal(status, self._body(reader, length))
@@ -171,7 +173,7 @@ class VphonedHttpDriver:
         with _reading():
             stream = source.open("rb")
             size = source.stat().st_size
-        with stream, _deadline(1800) as deadline, self._open(deadline) as connection:
+        with stream, self._ready(1800) as (connection, deadline):
             status, length, reader = self._exchange(connection, "PUT", target, (stream, size), deadline)
             raw = self._body(reader, length)
         if status != 200:
@@ -188,6 +190,25 @@ class VphonedHttpDriver:
         )
 
     # MARK: Checked connections
+
+    @contextmanager
+    def _ready(self, timeout: float) -> Iterator[tuple[socket.socket, float]]:
+        """A checked connection and the deadline for the request, which starts only once the phone is known."""
+        try:
+            with _deadline(self.CHECK_SECONDS) as deadline:
+                opened = self._open(deadline)
+        except PhoneError as error:
+            if error.code != "timeout":
+                raise
+            # Another code, because here it is certain that the request was never sent.
+            raise PhoneError(
+                "check_timeout",
+                f"The phone did not say within {self.CHECK_SECONDS:g} seconds which phone it is, so the request was "
+                "not sent.",
+                hint=error.hint,
+            ) from None
+        with opened as connection, _deadline(timeout) as deadline:
+            yield connection, deadline
 
     def _open(self, deadline: float) -> socket.socket:
         """A connection to the allowed phone, past the emulator's greeting."""
@@ -400,7 +421,7 @@ def _deadline(timeout: float) -> Iterator[float]:
     try:
         yield time.monotonic() + timeout
     except TimeoutError:
-        raise PhoneError("timeout", f"The phone did not answer within {timeout:g} seconds.") from None
+        raise timed_out(timeout) from None
     except OSError:
         raise dropped() from None
 

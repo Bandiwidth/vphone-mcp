@@ -233,6 +233,12 @@ Only below `/var/mobile`, `/var/tmp` and `/tmp`, never keychain or keybag files,
 
 Every action, and every use of a secret, is written to `audit.jsonl` in the sessions folder: one line before it is sent and one with the outcome. For a creation the outcome is `started`; how it ended is in its folder below `jobs`. The end of a capture has its own line, also when it ended by itself. If the first line cannot be written, nothing is sent. Refused confirmations are logged too. The log keeps app IDs and file paths. It leaves out typed text and its length, element names, positions, single-letter keys, account names, secret values and everything in a URL after the site. The file grows without limit and is an ordinary file, so any program of yours can change it.
 
+### When the phone is slow
+
+A phone in vphone-windows can need over 30 seconds for one answer, above all while it starts. An ordinary request may take 90 seconds, and longer ones more. Then the answer is `timeout`. A request that only reads can simply be asked again later. An action is never repeated by this server: its answer is `outcome_unknown`, see below. If the phone does not even say which phone it is, the answer is `check_timeout`, and nothing was sent.
+
+While it starts, a phone can also name the Home Screen as the app in front although it still shows the Apple logo. It marks that as not verified, and so does `vphone_app_foreground`. No other tool relies on that answer. Take a screenshot to be sure.
+
 ### When an answer is `outcome_unknown`
 
 The phone did not confirm the action. It may have happened, so the server does not repeat it. Look at the phone first.
@@ -446,7 +452,8 @@ On vphone-windows:
 - Anything on a real phone. The connection follows the source code of vphone-windows 0.6.0, its emulator and vphoned 2.20.0, but has only met the fake one.
 - Whether the emulated phone reports its UDID in the expected form, `<chip ID>-<ECID>`. If it does not, every tool answers `unverified_phone`, and the check needs a change.
 - Whether the emulator runs as an ordinary process of the same user that this server may look at.
-- Speed. The emulator is slow, so a tool can reach its time limit, above all for screenshots, OCR and the element tree.
+- Speed. In a first trial without this server, a real phone took up to 33 seconds for one answer while it started, and some answers did not come within 40. The time limits allow for that, but have not met a real phone yet.
+- How long Cursor itself waits for a tool. If it gives up first, look at the phone before an action is repeated.
 
 On a Mac:
 

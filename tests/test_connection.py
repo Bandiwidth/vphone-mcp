@@ -13,7 +13,9 @@ import pytest
 from vphone_mcp.driver import Capture
 from vphone_mcp.errors import PhoneError
 from vphone_mcp.fake.guest import FakeGuest
-from vphone_mcp.phone import Phone
+from vphone_mcp.http_driver import VphonedHttpDriver
+from vphone_mcp.permissions import ACTION_METHODS, SECRETS, Permissions
+from vphone_mcp.phone import READ_ONLY_METHODS, Phone
 from vphone_mcp.socket_driver import VphoneSocketDriver, connect_unix
 
 
@@ -83,6 +85,41 @@ def test_silent_phone_times_out(guest: FakeGuest):
     guest.faults.append("hang")
     driver = VphoneSocketDriver(Path("x"), connect=guest.connect)
     fails("timeout", driver.rpc, "apps.foreground", {}, timeout=0.2)
+
+
+def test_a_timeout_says_what_to_do_and_is_not_repeated(guest: FakeGuest, sleeps):
+    guest.method_faults["apps.foreground"] = "hang"
+    phone = Phone("test", VphoneSocketDriver(Path("x"), connect=guest.connect), sleep=sleeps.append)
+    error = fails("timeout", phone.call, "apps.foreground", timeout=0.2)
+    assert "within 0.2 seconds" in error.message and "still be starting" in error.hint
+    assert [r["method"] for r in guest.requests].count("apps.foreground") == 1 and sleeps == []
+
+
+class PatientDriver:
+    """Notes how long each request may take."""
+
+    kind, pinned_version, image_suffix, tool_methods, lacks = "other", "2", ".png", {}, ()
+
+    def __init__(self) -> None:
+        self.allowed: dict[str, float] = {}
+
+    def rpc(self, method, params, *, timeout):
+        self.allowed[method] = timeout
+        names = sorted(READ_ONLY_METHODS | set(ACTION_METHODS))
+        return {"methods": [{"name": name} for name in names]} if method == "methods.list" else {}
+
+
+def test_every_request_may_take_as_long_as_a_slow_phone_needs():
+    """A real phone needed up to 33 seconds for one answer while it started, and sometimes more than 40."""
+    driver = PatientDriver()
+    phone = Phone("test", driver, Permissions(True, True, frozenset(SECRETS)))
+    for method in READ_ONLY_METHODS:
+        phone.call(method)
+    for method in ACTION_METHODS:
+        phone.act(method)
+    assert set(driver.allowed) == READ_ONLY_METHODS | set(ACTION_METHODS)
+    assert min(driver.allowed.values()) >= 90
+    assert VphonedHttpDriver.CHECK_SECONDS >= 90
 
 
 # MARK: Size limits

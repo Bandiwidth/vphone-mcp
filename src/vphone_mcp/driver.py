@@ -14,6 +14,9 @@ from typing import Any, Protocol
 
 from .errors import PhoneError, not_supported
 
+# How long one ordinary request may take. A phone in an emulator can need over 30 seconds while it starts.
+PATIENCE = 90.0
+
 # method -> (params sent, result fields relied on)
 MethodUse = Mapping[str, tuple[tuple[str, ...], tuple[str, ...]]]
 
@@ -63,6 +66,14 @@ class PhoneDriver(Protocol):
 
 def dropped() -> PhoneError:
     return PhoneError("connection_dropped", "The connection closed before the whole reply arrived.", retryable=True)
+
+
+def timed_out(seconds: float) -> PhoneError:
+    return PhoneError(
+        "timeout",
+        f"The phone did not answer within {seconds:g} seconds.",
+        hint="It may still be starting, or be busy. Wait a minute, then ask with machine_status.",
+    )
 
 
 def not_connected() -> PhoneError:
