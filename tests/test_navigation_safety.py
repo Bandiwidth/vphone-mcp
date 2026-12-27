@@ -195,3 +195,28 @@ def test_app_step_rejects_changed_pixels_in_the_same_app(setup, monkeypatch):
     result, _ = navigation.step("demo", app, shot["observation_id"], 100, 200, None, "Editor")
     assert result["outcome"] == "blocked" and result["reason"] == "screen_changed"
     assert not guest.touches
+
+
+@pytest.mark.parametrize("previously_observable", [True, False])
+def test_polling_for_delayed_marker_sends_one_touch(setup, monkeypatch, previously_observable):
+    guest, tools, control = setup
+    monkeypatch.setattr(Screens, "SETTLE", 0)
+    navigation = Navigation(tools, control)
+    app = "com.example.demonotes"
+    checks = 0
+
+    def tree(params):
+        nonlocal checks
+        if guest.touches:
+            checks += 1
+            if checks > 1:
+                guest.elements = [guest.elements[0] | {"label": "Arrived"}]
+        elif not previously_observable:
+            raise GuestRefusal("unavailable", "The accessibility tree is unavailable")
+        return guest._ui_tree(params)
+
+    guest.overrides["ui.tree"] = tree
+    shot, _ = navigation.observe("demo", app)
+    result, _ = navigation.step("demo", app, shot["observation_id"], 100, 200, None, "Arrived", 2)
+    assert checks >= 2 and len(guest.touches) == 1
+    assert result["outcome"] == ("verified" if previously_observable else "sent_unverified")

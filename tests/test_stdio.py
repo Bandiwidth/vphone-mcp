@@ -286,7 +286,13 @@ def test_an_app_can_be_installed_driven_and_removed(tmp_path: Path):
             observed = await call("app_observe", **app)
             assert observed["status"] == "observed"
             step = await call(
-                "app_step", **app, observation_id=observed["observation_id"], x=100, y=200, expected_text="Editor"
+                "app_step",
+                **app,
+                observation_id=observed["observation_id"],
+                x=100,
+                y=200,
+                expected_text="Editor",
+                wait_seconds=0,
             )
             assert step["outcome"] == "sent_unverified"
             assert (await call("explore_report", **app))["unverified_steps"] == 1

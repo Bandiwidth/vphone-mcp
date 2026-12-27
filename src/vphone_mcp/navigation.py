@@ -26,7 +26,8 @@ class Observation:
     id: str
     bundle_id: str
     screen_id: str
-    labels: dict[str, str]
+    labels: dict[str, set[str]]
+    comparable_sources: set[str]
     artifact: str
 
 
@@ -60,12 +61,15 @@ class Navigation:
         if foreground_identity(phone) != picture.foreground:
             phone.picture(screen_id, use=True)
             return {"bundle_id": bundle_id, "status": "context_changed"}, None
-        visible_text = {
-            value.casefold().strip(): source
-            for rows, key, source in ((lines or [], "text", "host_ocr"), (items, "label", "accessibility"))
-            for item in rows
-            if isinstance(value := item.get(key), str) and value.strip()
-        }
+        visible_text: dict[str, set[str]] = {}
+        for rows, key, source in ((lines or [], "text", "host_ocr"), (items, "label", "accessibility")):
+            for item in rows:
+                value = item.get(key)
+                if isinstance(value, str) and value.strip():
+                    visible_text.setdefault(value.casefold().strip(), set()).add(source)
+        comparable_sources = {"host_ocr"} if lines is not None else set()
+        if "items" in tree and "note" not in tree and not (tree.get("truncated") or tree.get("omitted_from_reply")):
+            comparable_sources.add("accessibility")
         landmarks = [
             (row.get("role"), row.get("identifier"), row.get("label"))
             for row in items
@@ -73,7 +77,9 @@ class Navigation:
         ]
         signature = json.dumps(landmarks or sorted(visible_text) or picture.frame_digest, ensure_ascii=False)
         state = hashlib.sha256(f"{bundle_id}:{picture.degrees}:{signature}".encode()).hexdigest()[:20]
-        self._latest[machine] = Observation(screen_id, bundle_id, state, visible_text, meta["artifact"]["path"])
+        self._latest[machine] = Observation(
+            screen_id, bundle_id, state, visible_text, comparable_sources, meta["artifact"]["path"]
+        )
         return {
             "bundle_id": bundle_id,
             "status": "observed",
@@ -94,6 +100,7 @@ class Navigation:
         y: float,
         destination: tuple[float, float] | None,
         expected_text: str | None,
+        wait_seconds: float = 0,
     ) -> tuple[Row, Shown | None]:
         self.tools.machines.permissions.require(CHANGE)
         phone = self.tools.machines.phone(machine)
@@ -130,8 +137,7 @@ class Navigation:
             self._latest.pop(machine, None)
         else:
             try:
-                time.sleep(Screens.SETTLE)
-                after, image = self.observe(machine, bundle_id)
+                after, image, evidence_source = self._observe_after(machine, bundle_id, before, marker, wait_seconds)
             except (OSError, PhoneError):
                 result["outcome"] = "unknown"
                 result["reason"] = "observation_failed"
@@ -141,8 +147,8 @@ class Navigation:
                     result["outcome"] = "context_unverified"
                 else:
                     result |= {"after": current.screen_id, "after_image": current.artifact}
-                    if marker is not None and marker in current.labels:
-                        result |= {"outcome": "verified", "marker_source": current.labels[marker]}
+                    if evidence_source is not None:
+                        result |= {"outcome": "verified", "marker_source": evidence_source}
                     elif marker is None and before.screen_id != current.screen_id:
                         result["outcome"] = "observed_transition"
                     else:
@@ -160,6 +166,25 @@ class Navigation:
         if after:
             result["observation"] = after
         return result, image
+
+    def _observe_after(
+        self, machine: str, bundle_id: str, before: Observation, marker: str | None, wait_seconds: float
+    ) -> tuple[Row, Shown | None, str | None]:
+        deadline = time.monotonic() + wait_seconds
+        time.sleep(Screens.SETTLE)
+        while True:
+            after, image = self.observe(machine, bundle_id)
+            current = self._latest.get(machine)
+            if marker is None or current is None:
+                return after, image, None
+            sources = before.comparable_sources & current.labels.get(marker, set())
+            if sources:
+                source = "accessibility" if "accessibility" in sources else "host_ocr"
+                return after, image, source
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return after, image, None
+            time.sleep(min(0.5, remaining))
 
     def report(self, machine: str, bundle_id: str, session_id: str | None, limit: int) -> Row:
         self.tools.machines.require_allowed(machine)

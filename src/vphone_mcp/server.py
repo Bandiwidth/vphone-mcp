@@ -252,12 +252,16 @@ def build_server(
         y: Pixel,
         expected_text: Annotated[str | None, Field(min_length=1, max_length=256)] = None,
         swipe_to: tuple[Pixel, Pixel] | None = None,
+        wait_seconds: Annotated[float, Field(ge=0, le=15, allow_inf_nan=False)] = 5,
     ) -> list[Any]:
         """Tap or swipe from the last app observation. Verify a new visible label if supplied.
 
-        An exploratory step can record a transition without a label. Off unless changes are allowed.
+        Poll the screen for a supplied label without repeating input. An exploratory step can record a
+        transition without a label. Off unless changes are allowed.
         """
-        meta, shown = await _run(navigation.step, machine, bundle_id, observation_id, x, y, swipe_to, expected_text)
+        meta, shown = await _run(
+            navigation.step, machine, bundle_id, observation_id, x, y, swipe_to, expected_text, wait_seconds
+        )
         return [_dump(meta), *([Image(data=shown.data, format=shown.kind)] if shown else [])]
 
     @tool("Review app navigation evidence")
