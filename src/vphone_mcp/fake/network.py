@@ -16,16 +16,21 @@ MODES = ("nat", "tunnel", "none")
 _PROXY = ("intercept", "interceptUDP", "interceptDNS", "interceptBlockQUIC")
 
 
+def _lock_path(path: Path) -> Path:
+    # The fixture can delete the VM while a fake guest still has a network request in flight.
+    return path.parent.parent / f".{path.parent.name}.{path.stem}.lock"
+
+
 def _read(path: Path) -> dict[str, Any] | None:
     try:
-        with locked(path.with_suffix(".lock"), "The test guest is updating its network settings."):
+        with locked(_lock_path(path), "The test guest is updating its network settings."):
             return json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return None
 
 
 def _write(path: Path, network: dict[str, Any]) -> None:
-    with locked(path.with_suffix(".lock"), "The test guest is updating its network settings."):
+    with locked(_lock_path(path), "The test guest is updating its network settings."):
         path.write_text(json.dumps(network), encoding="utf-8")
 
 
