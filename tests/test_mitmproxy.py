@@ -17,6 +17,7 @@ import ssl
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections.abc import Iterator
@@ -280,7 +281,10 @@ class World:
         self.guest = FakeGuest()
         self.guest.folder = self.folder
         self.listener = socket.socket(socket.AF_UNIX)
-        self.listener.bind(str(self.folder / "vphone.sock"))
+        # A socket's path has room for about 100 characters, and temporary folders can be longer, above all on a Mac.
+        with tempfile.TemporaryDirectory(prefix="vpt-", dir="/tmp") as short:
+            (Path(short) / "alpha").symlink_to(self.folder)
+            self.listener.bind(f"{short}/alpha/vphone.sock")
         self.listener.listen()
         threading.Thread(target=self._serve, daemon=True).start()
         cli = tmp / "vphone-cli"
