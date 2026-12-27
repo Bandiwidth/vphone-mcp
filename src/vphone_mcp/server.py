@@ -111,7 +111,8 @@ ScreenshotId = Annotated[
 ]
 Look = Annotated[bool, Field(description="Attach a new screenshot afterwards. Only leave it out to save space")]
 Processors = Annotated[
-    int | None, Field(ge=2, le=8, description="2 to 8. Leave out for 8. Fewer can help when a phone fails to start")
+    int | None,
+    Field(ge=2, le=8, description="2 to 8. Leave out for vphone's own choice. Fewer can help a phone that hangs"),
 ]
 Token = Annotated[
     str | None,

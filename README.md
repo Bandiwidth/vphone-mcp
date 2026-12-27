@@ -5,7 +5,8 @@ An MCP server that lets Cursor look at a virtual iPhone and, if you allow it, us
 - **Read-only until you change its settings.** Tools that start, stop, make, tap, install, change, record traffic, delete or read secrets are off. Each kind is turned on by itself, and no tool or prompt can turn one on. It cannot run commands on a phone.
 - **Pinned** to vphone 3.4.6 (commit `97ab315`) on a Mac, and to vphone-windows 0.6.0 with its vphoned 2.20.0 (commit `a7a0bf3`). Each phone's own method list decides what works on it.
 - **Local.** It runs over stdio and needs no account. It opens no network port, except on 127.0.0.1 while it records traffic.
-- **Not yet proven on a real phone.** So far it has only run against the fake phones and fake programs in this repository.
+- **Mac: beta, untested on a real Mac.** Every Mac part has only met the fake phones and fake programs in this repository. The server says so too, in `vphone_server_status` and `vphone_machines_list`.
+- **Windows: tried on one real phone**, on 26 December 2026. [What was tried where](#what-was-tried-where) lists the tools.
 
 ## Try it on this Windows PC with fake phones
 
@@ -40,6 +41,19 @@ To try the tools that change things, turn on `vphone-demo-control` instead. It a
 
 Nothing is downloaded: small stand-ins take the place of vphone's programs, and a fake phone does not really go back to a snapshot. The fake phones forget everything when the server restarts. Files the server saves go to `demo-data/`, which git ignores. Delete that folder at any time.
 
+## What was tried where
+
+Each tool's own description ends with this too.
+
+| | Windows, vphone-windows 0.6.0 | Mac, vphone 3.4.6 (beta) |
+| --- | --- | --- |
+| **Worked on a real phone** | `server_status`, `machines_list`, `machine_status`, `machine_stop`, `task_status`, `method_search`, `screenshot`, `screen_unlock`, `ui_press`, `apps_list`, `app_info`, `app_foreground`, `app_launch`, `files_list`, `files_find`, `file_read`, `file_pull`, `crashes_list` | Nothing yet |
+| **Ran on a real phone, but the result stayed open** | `logs_capture` (no line arrived), `ui_type` (no text field was open) | Nothing yet |
+| **The real phone refused it** | `ui_tap`, `ui_tap_point`, `screen_text` with `mode=tree`, `ui_wait`: it gives no positions. `ui_swipe` needs the same | Not known |
+| **Worked on real screenshots, without the phone** | `screen_text` with `mode=ocr`, with the text recognition of Windows | The part for macOS has never run |
+| **Only with fake phones** | Everything else, above all `screen_tap`, `screen_swipe`, `screen_element`, `screen_auto_lock`, `url_open` | Everything |
+| **Not possible** | Snapshots, deleting a machine, live traffic capture | |
+
 ## Tools that read
 
 These are always on.
@@ -49,8 +63,9 @@ These are always on.
 | `vphone_server_status` | Version, allowed machines and session folder | Yes | Yes |
 | `vphone_machines_list` | The machines this server may use | Yes | Yes |
 | `vphone_machine_status` | Whether a phone answers, its model and iOS version, and which tools it lacks | Yes | Yes, but no vphone version: vphone-windows records none |
-| `vphone_screenshot` | Saves the full image and shows it | PNG, with a small preview | JPEG, shown in full |
-| `vphone_screen_text` | Screen text from accessibility elements or OCR | Yes | Yes |
+| `vphone_screenshot` | Saves the phone's image, and shows it at most 1500 pixels high, with a grid if you want one | PNG | JPEG |
+| `vphone_screen_text` | Screen text from accessibility elements, or read from a new screenshot on this computer | Yes | Yes |
+| `vphone_screen_element` | What the phone names at a place in a screenshot | Yes | Yes |
 | `vphone_apps_list`, `vphone_app_info`, `vphone_app_foreground` | Installed apps, one app's details, and the app in front | Yes | Yes |
 | `vphone_files_list`, `vphone_files_find` | Browse and search files on the phone | Yes | Yes |
 | `vphone_file_read` | Reads text, JSON, plist and crash report files with likely secrets hidden | Yes | Yes |
@@ -156,6 +171,8 @@ A tool that is off answers `disabled`, contacts no phone and starts no program. 
 
 | Tool | What it does |
 | --- | --- |
+| `vphone_screen_tap`, `vphone_screen_swipe` | Tap, double tap, long press, swipe or scroll at a place in the newest screenshot |
+| `vphone_screen_auto_lock` | Sets after how long the phone turns its screen off |
 | `vphone_ui_tap` | Taps something by its name. If several things fit, it taps none and lists them |
 | `vphone_ui_tap_point`, `vphone_ui_swipe` | Tap, double tap, long press or swipe at a position in points |
 | `vphone_ui_type`, `vphone_ui_press` | Type or paste text; press a button or key |
@@ -165,6 +182,8 @@ A tool that is off answers `disabled`, contacts no phone and starts no program. 
 | `vphone_file_upload` | Copies a file from the inbox folder to the phone |
 | `vphone_folder_create`, `vphone_file_move`, `vphone_file_copy` | Work with files on the phone |
 | `vphone_capture_start`, `vphone_capture_stop` | Mac only. See [Record and audit traffic](#record-and-audit-traffic) |
+
+The tools for the screen, and those that open or close an app or a URL, attach a new screenshot to their answer.
 
 **Deleting**, with `VPHONE_MCP_ALLOW_DESTRUCTIVE=on`. Each also needs a preview and a confirmation:
 
@@ -194,6 +213,20 @@ To turn some on, add the settings to the server's `env` in `mcp.json`, then rest
 
 On a Mac they go into the `env ...` part of the SSH command, before the path to Python: `env VPHONE_MCP_ALLOW_CHANGES=on VPHONE_MCP_ALLOWED_MACHINES=...`.
 
+### Use an app by its screenshots
+
+1. `vphone_app_launch` opens the app, or `vphone_url_open` opens a web address. The answer has a screenshot with a `screenshot_id`.
+2. `vphone_screen_tap` or `vphone_screen_swipe` gets that ID and a position in pixels of the attached image. `vphone_screenshot` with `grid=true` helps to find it. `vphone_screen_text` with `mode=ocr` gives the positions of text.
+3. The answer has the next screenshot. Go on with its ID.
+
+**When a touch is refused.** A screenshot is good for one touch and for two minutes. Right before the touch the server asks the phone again. It sends nothing if the screen is dark or locked, if it was turned or has another size, if the phone does not say how it is turned, or if anything else was done on the phone since. It never guesses a position.
+
+**What an answer means.** *Sent* means that the phone took the touch, the keys or the address. Whether it did anything is visible only in the new screenshot.
+
+**Names instead of positions.** `vphone_ui_tap` and `vphone_ui_wait` need the phone to say where things are. The phone tried on Windows does not. There `ui_tap` answers `no_positions` and taps nothing, while `screen_text` and `ui_wait` read the names without positions. They can then also name things outside the visible part.
+
+**A dark screen.** A new phone turns its screen off after about a minute. The tools then answer `screen_off`. `vphone_screen_unlock` wakes it, and `vphone_screen_auto_lock` with 0 keeps it on, if the phone accepts that.
+
 ### Deleting: preview and confirmation
 
 The first call deletes nothing. It shows what would go and returns a token. Only a second call with that token deletes. A token works once, for five minutes, and only for the same tool, phone and target. If the target changed in between, a new preview is needed.
@@ -206,6 +239,8 @@ The server uses vphone's own programs for this: `vphone-cli` on a Mac, and the s
 
 - **On a Mac**, set `VPHONE_MCP_VPHONE_CLI` to the full path of `vphone-cli`. Without it these tools answer `tool_not_found`.
 - **On Windows**, nothing needs to be set if vphone-windows is in its usual folder.
+
+**Processors.** `processors` (2 to 8) sets how many a phone gets. Without it, vphone chooses. The PC of the first trial could make a phone only with 2. On a Mac the number is saved for the machine, so it also counts for later starts.
 
 **Making a phone.** You choose the name first: add it to `VPHONE_MCP_ALLOWED_MACHINES`, or to `VPHONE_MCP_WINDOWS_PHONES` with an empty or new folder and a free port, and restart the server. The agent can only make phones with such a name, and making one never adds a name. An existing machine is never made again or overwritten.
 
@@ -378,9 +413,10 @@ A value the server does not understand stops it at the start.
 ## Safety
 
 - The model can use only machines in the settings above. No tool changes any setting. An agent that may edit files on your computer could still edit `mcp.json`, so do not approve that.
-- With the default settings, tools can call only 16 vphone methods, all of them reads, plus the screenshot, the file download and a look at the network mode. 24 more belong to the tools that are off. No other method can be called. A test checks each against the lists vphone publishes for both versions.
+- With the default settings, tools can call only 19 vphone methods, all of them reads, plus the screenshot, the file download and a look at the network mode. 26 more belong to the tools that are off. No other method can be called. A test checks each against the lists vphone publishes for both versions.
 - On vphone-windows, only four kinds of request exist in the code: health, method call, file download and file upload.
 - vphone's programs are started from a fixed list of arguments, never through a shell and never with administrator rights. Machine names, versions and devices are checked first. On Windows, PowerShell gets `-ExecutionPolicy Bypass` for that one call, as vphone-windows' own `vphone.cmd` does; no setting of Windows is changed.
+- Text in screenshots is read on this computer: on Windows with a small script in this repository, started the same way, and on a Mac with `osascript`. No picture is sent anywhere for that.
 - `vphone-cli` and the vphone-windows scripts are used from the folder in the settings as they are. The server does not check their contents.
 - **A tap can do anything the app allows**: buy, send or delete. The preview and confirmation cover only this server's own five deleting tools.
 - **Secret values are kept from the model by this server only.** They are saved in the session folder as plain text. An agent that may read files on your computer can open them.
@@ -432,27 +468,29 @@ For audits:
 
 For starting, stopping, making, snapshots and deleting, on both kinds of computer:
 
-- Anything with the real programs. The arguments, exit codes and progress lines follow the source code of vphone 3.4.6 and vphone-windows 0.6.0, but only stand-ins have been started.
+- Anything with the real programs, except stopping a phone on Windows. The arguments, exit codes and progress lines follow the source code of vphone 3.4.6 and vphone-windows 0.6.0.
 - Whether a creation really goes on when Cursor or the SSH connection ends.
-- On Windows, whether this server may start the phone and then sees it as its own user's process.
+- On Windows, whether a phone that this server started is seen as its own user's process.
 - On a Mac, whether making a phone works over SSH with nobody signed in at its screen. Its last step opens a window, and macOS can ask for access to removable volumes. Allow that once at the screen.
 - On a Mac, whether a cancel ends every process of a creation. The server interrupts them, then asks vphone to stop the machine. A template that was being built could be left behind.
 - On a Mac, whether progress appears at once or in larger pieces.
 
 For the tools that change things, on both kinds of phone:
 
-- Anything on a real phone. The method names and fields match vphone's published lists, but only fake phones have been tapped, typed on, installed to or deleted from.
+- Whether `vphone_screen_tap` and `vphone_screen_swipe` touch the right place. The way follows vphone's source code and its own tests, for both kinds of phone, but only fake phones were touched.
+- Whether an app takes such a touch as one of a finger, and how far a swipe scrolls.
+- Whether the phone accepts another auto-lock time.
+- Installing, uploading, changing and deleting files, and uninstalling on a real phone.
 - Whether `vphone_ui_tap` finds and counts elements as expected. It lets the phone do the matching, but vphone does not document how it answers when nothing fits.
 - Whether an app from a real `.ipa` installs and starts. The demo file contains no program.
 - Whether typing reaches the focused field, and whether pasting replaces the phone's clipboard.
-- A position in pixels that happens to lie inside the screen in points cannot be recognized as wrong.
+- With `vphone_ui_tap_point` and `vphone_ui_swipe`, a position in pixels that happens to lie inside the screen in points cannot be recognized as wrong.
 
 On vphone-windows:
 
-- Anything on a real phone. The connection follows the source code of vphone-windows 0.6.0, its emulator and vphoned 2.20.0, but has only met the fake one.
-- Whether the emulated phone reports its UDID in the expected form, `<chip ID>-<ECID>`. If it does not, every tool answers `unverified_phone`, and the check needs a change.
-- Whether the emulator runs as an ordinary process of the same user that this server may look at.
-- Speed. In a first trial without this server, a real phone took up to 33 seconds for one answer while it started, and some answers did not come within 40. The time limits allow for that, but have not met a real phone yet.
+- Everything above that was only tried with fake phones. The connection itself, the check of the right phone and the time limits worked in the trial.
+- Why the phone's log stayed empty. Most likely its agent may not listen to the log, and does not say so. The tool then explains what to try.
+- Whether `vphone_screen_text` with `mode=ocr` finds enough. On real screenshots it read most text, and missed some small or colored labels.
 - How long Cursor itself waits for a tool. If it gives up first, look at the phone before an action is repeated.
 
 On a Mac:
@@ -468,6 +506,8 @@ On a Mac:
 .\.venv\Scripts\python.exe -m pytest
 .\.venv\Scripts\ruff.exe check .
 ```
+
+Screenshots are in `picture.py` (size, grid and the place on the touch panel) and `screen.py` (which one may still be used, and clear errors). `ocr.py` reads text in them. `support.py` holds what was tried where. Move a tool there after it worked on a real phone.
 
 Tools never open a connection themselves. They use `Phone` (`phone.py`), which uses a driver (`driver.py`). `socket_driver.py` reaches vphone on a Mac. `http_driver.py` reaches vphone-windows, and `emulator.py` checks which process answers there.
 
