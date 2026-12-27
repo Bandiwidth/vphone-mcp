@@ -215,6 +215,11 @@ def check_token(token: str, place: str, now: float) -> Iterator[Hit]:
     header, content = parts
     if str(header.get("alg") or "none").lower() == "none":
         yield "JWT-UNSIGNED", place, "alg: none"
+    links = [name for name in ("jku", "x5u", "jwk") if name in header]
+    if re.search(r"\.\.|[/\\';]", str(header.get("kid") or "")):
+        links.append("kid")
+    if links:
+        yield "JWT-KEY-LINK", place, ", ".join(links)
     names = sorted(str(name) for name in content if str(name).lower() in _SENSITIVE_CLAIMS)
     if names:
         yield "JWT-SENSITIVE-CONTENT", place, quote(", ".join(names))
@@ -228,6 +233,8 @@ def check_token(token: str, place: str, now: float) -> Iterator[Hit]:
         life = expiry - (issued if isinstance(issued, (int, float)) else now)
         if life > _WEEK:
             yield "JWT-LONG-LIFE", place, f"about {life / 86400:.0f} days"
+    if missing := [name for name in ("iss", "aud") if not content.get(name)]:
+        yield "JWT-NO-ISSUER", place, f"no {' and no '.join(missing)}"
 
 
 # MARK: Contents

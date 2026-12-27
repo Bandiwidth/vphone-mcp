@@ -296,6 +296,21 @@ def _traffic_blocks(traffic: dict[str, Any]) -> list[tuple[str, Any]]:
             for row in traffic["graphql"]
         ]
         out += [("h3", "GraphQL operations"), ("table", (["Name", "Kind", "Calls", "Depth"], rows))]
+    trackers = [row for row in traffic.get("trackers") or [] if isinstance(row, dict)]
+    if trackers:
+        rows = [
+            [
+                ("code", row.get("host")),
+                ("text", row.get("service")),
+                ("text", str(row.get("requests"))),
+                ("text", {True: "Yes", False: "No"}.get(row.get("declared"), "Not compared")),
+            ]
+            for row in trackers
+        ]
+        out += [
+            ("h3", "Known tracking and analytics services"),
+            ("table", (["Host", "Service", "Requests", "In a privacy file"], rows)),
+        ]
     if traffic["documents"]:
         out.append(("fixed", "Descriptions of the API in OpenAPI form, without values, are in the session folder:"))
         out.append(("table", (["File"], [[("code", name)] for name in traffic["documents"]])))

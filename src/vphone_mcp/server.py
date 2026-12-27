@@ -391,10 +391,20 @@ def build_server(tools: Tools, control: Control, lifecycle: Lifecycle, captures:
         file: TrafficFile = None,
         offset: Annotated[int, Field(ge=0, description="next_offset from the previous page")] = 0,
         limit: Limit = 50,
+        look_in: Annotated[
+            Literal["rows", "headers", "bodies", "everything"],
+            Field(description="Where to look for text: the rows shown, or the headers and bodies of each request"),
+        ] = "rows",
+        method: Annotated[str | None, Field(description="Such as POST", max_length=20)] = None,
+        status: Annotated[str | None, Field(description="Such as 404 or 4xx. none: no answer", max_length=4)] = None,
         session: SessionId = None,
     ) -> str:
-        """The recorded traffic of a phone, of all its apps together. Secrets are hidden. Sends nothing."""
-        return _dump(await _run(traffic.traffic_list, machine, view, host, text, file, offset, limit, session))
+        """The recorded traffic of a phone, of all its apps together, and a search in it. Sends nothing.
+
+        Secrets are hidden before the search, so text in them is never found.
+        """
+        rows = (machine, view, host, text, file, offset, limit, session, look_in, method, status)
+        return _dump(await _run(traffic.traffic_list, *rows))
 
     @tool("Read request")
     async def vphone_traffic_read(
@@ -422,12 +432,27 @@ def build_server(tools: Tools, control: Control, lifecycle: Lifecycle, captures:
         file: TrafficFile = None,
         session: SessionId = None,
     ) -> str:
-        """Check an app's recorded traffic: encryption, sign-in, tokens, cookies, headers, answers and GraphQL.
+        """Check an app's recorded traffic: encryption, sign-in, tokens, cookies, answers, GraphQL and trackers.
 
-        Also writes an OpenAPI description of each host, without values. Sends nothing. The leads go into the app's
-        audit and report, next to those of app_audit.
+        Also looks for device IDs and locations, compares them with the privacy file app_audit read, and looks for
+        tokens from the files app_collect saved. So call those two first. Writes an OpenAPI description of each host,
+        without values. Sends nothing. The leads go into the app's audit and report, next to those of app_audit.
         """
         return _dump(await _run(traffic.traffic_audit, machine, bundle_id, hosts, file, session))
+
+    @tool("Export traffic with secrets", SECRET)
+    async def vphone_traffic_export(
+        machine: Machine,
+        hosts: Annotated[list[HostName], Field(description="Only requests to these hosts", max_length=50)],
+        file: TrafficFile = None,
+        session: SessionId = None,
+    ) -> str:
+        """Save recorded traffic as a HAR file for other programs. Only when the user asks for exactly that.
+
+        WARNING: the file holds passwords, tokens and personal data, nothing is hidden. It stays in the session folder,
+        and its content is not shown here. Off unless the user allows traffic-export.
+        """
+        return _dump(await _run(traffic.traffic_export, machine, hosts, file, session))
 
     @tool("Record finding", NOTES)
     async def vphone_finding_record(

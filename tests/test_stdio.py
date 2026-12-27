@@ -83,7 +83,12 @@ DESTROY_TOOLS = {
     "vphone_snapshot_delete",
     "vphone_snapshot_revert",
 }
-SECRET_TOOLS = {"vphone_clipboard_read", "vphone_keychain_list", "vphone_keychain_value"}
+SECRET_TOOLS = {
+    "vphone_clipboard_read",
+    "vphone_keychain_list",
+    "vphone_keychain_value",
+    "vphone_traffic_export",
+}
 
 
 def with_server(args: list[str], check, env: dict[str, str] | None = None) -> None:
@@ -143,6 +148,7 @@ REQUIRED = {
     "file": "note.txt",
     "from_x": 1,
     "from_y": 1,
+    "hosts": ["api.example.com"],
     "name": "clean",
     "path": "/var/tmp/a",
     "source": "/var/tmp/a",
@@ -312,7 +318,9 @@ def test_real_server_starts_without_a_phone(tmp_path: Path):
         assert status["allowed_machines"] == ["mine", "windows"]
         permissions = status["permissions"]
         assert (permissions["change"], permissions["destroy"]) == (True, False)
-        assert permissions["secrets"] == {"clipboard": True, "keychain-list": False, "keychain-value": False}
+        others = dict.fromkeys(("keychain-list", "keychain-value", "traffic-export"), False)
+        assert permissions["secrets"] == {"clipboard": True} | others
+        assert permissions["check_hosts"] == [] and permissions["library_check"] is False
         assert status["read_only"] is False
         assert status["programs"]["vphone_cli"] is None
         assert status["programs"]["vphone_windows"] == str(tmp_path / "no-such-app")

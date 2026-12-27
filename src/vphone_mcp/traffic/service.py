@@ -17,17 +17,20 @@ from ..appaudit.rules import SEVERITIES
 from ..appaudit.service import Audits, Leads
 from ..errors import PhoneError
 from ..inbox import Inbox, check_bundle_id
+from ..permissions import TRAFFIC_EXPORT
 from ..redact import redact, redact_text
 from ..session import Session
 from ..tools import fit
-from . import checks, graphql, schema
+from . import checks, graphql, har, schema
 from .capture import TOOL as CAPTURED
 from .capture import Captures
 from .clean import clean_body, clean_headers, clean_text, clean_url
+from .privacy import Privacy
 from .store import Exchange, Notice, har_entries, is_own_format, read
 
 IMPORTED = "traffic_import"
 AUDITED = "traffic_audit"
+EXPORTED = "traffic_export"
 _MAX_IMPORT = 300 << 20
 _MAX_DOCUMENTS = 10
 _MAX_OPERATIONS = 200
@@ -36,6 +39,8 @@ _HOST = re.compile(
     r"(?:\*\.)?[a-z0-9_](?:[a-z0-9_-]*[a-z0-9_])?(?:\.[a-z0-9_](?:[a-z0-9_-]*[a-z0-9_])?)*|[0-9a-f:]{3,45}"
 )
 _REFERENCE = re.compile(r"(\d{4,9}):(\d{1,9})")
+_STATUS = re.compile(r"[1-5](?:\d\d|xx)|none")
+_AROUND = 80
 
 Row = dict[str, Any]
 
@@ -152,6 +157,35 @@ class Traffic:
             "next": "traffic_list shows the hosts and requests.",
         }
 
+    def traffic_export(self, machine: str, hosts: list[str], file: str | None, session_id: str | None) -> Row:
+        """The only way out for raw traffic, so it has a permission of its own and a line in the audit log."""
+        self._machines.permissions.require(TRAFFIC_EXPORT)
+        session = self._audits.session(machine, session_id)
+        wanted = _check_hosts(hosts)
+        sources = self._sources(session, machine, file)
+        if any(source.row is None for source in sources):
+            raise PhoneError("capture_open", "The traffic is still being recorded.", hint="Call capture_stop first.")
+        with self._audits.audit.action(EXPORTED, "secret", machine, hosts=wanted, from_session=session.id):
+            path = session.new_file(machine, "traffic", "export-with-secrets.har")
+            items = self._items(session, sources)
+            count = har.write(path, (x for x in items if isinstance(x, Exchange) and matches(x.host, wanted)))
+            if not count:
+                path.unlink()
+                raise PhoneError(
+                    "no_traffic",
+                    "Nothing was recorded for these hosts.",
+                    hint="traffic_list shows the hosts that were recorded.",
+                )
+            saved = session.record(path, machine=machine, tool=EXPORTED, source="recorded traffic")
+        return {
+            "machine": machine,
+            "session": session.id,
+            "requests": count,
+            "file": saved["path"],
+            "size": saved["size"],
+            "warning": har.WARNING,
+        }
+
     # MARK: Looking
 
     @staticmethod
@@ -194,8 +228,19 @@ class Traffic:
         offset: int,
         limit: int,
         session_id: str | None,
+        look_in: str = "rows",
+        method: str | None = None,
+        status: str | None = None,
     ) -> Row:
         session = self._audits.session(machine, session_id)
+        if status and not _STATUS.fullmatch(status):
+            raise PhoneError(
+                "invalid_value", "Give a status such as 404 or 4xx, or none for requests without an answer."
+            )
+        if view == "hosts" and (method or status or look_in != "rows"):
+            raise PhoneError("invalid_value", "The view hosts takes only host and text. Use the view requests.")
+        if look_in != "rows" and not text:
+            raise PhoneError("invalid_value", "Say in text what to look for.")
         sources = self._sources(session, machine, file)
         wanted = _check_hosts([host]) if host else None
         reply: Row = {
@@ -215,13 +260,25 @@ class Traffic:
                 )
             reply |= {name: count for name, count in problems.items() if count}
         else:
-            found = (x for x in items if isinstance(x, Exchange) and (not wanted or matches(x.host, wanted)))
+            found = (
+                x
+                for x in items
+                if isinstance(x, Exchange)
+                and (not wanted or matches(x.host, wanted))
+                and (not method or x.method == method.upper())
+                and (not status or _has_status(x, status))
+            )
             if view == "endpoints":
+                if text and look_in != "rows":
+                    found = (x for x in found if _places(x, text, look_in))
                 apis = schema.describe(found)
                 rows = [row for name in sorted(apis) for row in apis[name].rows()]
+            elif text and look_in != "rows":
+                pairs = ((x, _places(x, text, look_in)) for x in found)
+                rows = [self._request_row(x) | {"found": places[:3]} for x, places in pairs if places]
             else:
                 rows = [self._request_row(exchange) for exchange in found]
-        if text:
+        if text and look_in == "rows":
             # Compared with what is shown, so that a search cannot be used to guess a hidden value.
             rows = [row for row in rows if text.casefold() in json.dumps(row, ensure_ascii=False).casefold()]
         page = fit(rows[offset : offset + limit], _REPLY)
@@ -311,6 +368,9 @@ class Traffic:
             raise PhoneError("capture_open", "The traffic is still being recorded.", hint="Call capture_stop first.")
 
         leads, facts = Leads(), {}
+        privacy = Privacy()
+        # Only what this session saved from the app. The keychain's values are not part of that.
+        values, trouble_with_files = self._audits.stored_tokens(ledger) if ledger.app else ({}, [])
         problems = {"full": 0, "damaged": 0}
         apis: dict[str, schema.Api] = {}
         operations: dict[tuple[str, str, str], Row] = {}
@@ -325,14 +385,20 @@ class Traffic:
                 if isinstance(item, Exchange):
                     if not matches(item.host, wanted):
                         left_out += 1
+                        privacy.note_other(item.host)
                         continue
                     seen += 1
                     own |= item.is_own
                     cut += item.request.body.cut or item.response.body.cut
                     apis.setdefault(item.host, schema.Api()).add(item)
                     self._note_operations(operations, item)
-                    for rule, label, place, quote in checks.check(item):
+                    for rule, label, place, quote in (*checks.check(item), *privacy.check(item)):
                         leads.add([(rule, place, quote)], label, _saved(source))
+                    for value, where in checks.sent_secrets(item) if values else ():
+                        if value in values:
+                            label, place, row = values[value]
+                            used = f"{place}, used in request {item.reference}, {where}"
+                            leads.add([("STORAGE-TOKEN-IN-USE", used, schema.endpoint(item))], label, row)
                     # Without its bodies, which are not needed any more.
                     exchanges.append(checks.without_bodies(item))
                 rows.append(item)
@@ -350,15 +416,36 @@ class Traffic:
                 hint="traffic_list shows the hosts that were recorded.",
             )
         self._drop_answered(leads, apis, facts)
+        manifests = ledger.audits[-1].get("privacy_manifests") if ledger.audits else None
+        manifests = [row for row in manifests if isinstance(row, dict)] if isinstance(manifests, list) else []
+        for rule, label, place, quote in privacy.compare(manifests) if manifests else ():
+            leads.add([(rule, place, quote)], label, None)
 
         order = {name: index for index, name in enumerate(SEVERITIES)}
         rows = redact(sorted(leads.rows.values(), key=lambda row: (order[row["severity"]], row["rule"], row["file"])))
         host_rows = self._host_rows(facts)
         blocked = [row["host"] for row in host_rows if row["state"] in ("blocked", "partly blocked")]
         not_checked = self._not_checked(host_rows, problems, cut, leads.left_out)
+        if not ledger.audits:
+            not_checked.append("The traffic against the app's privacy file: app_audit must read that file first")
+        elif not manifests:
+            not_checked.append("The traffic against the app's privacy file: none was found")
+        if not ledger.app:
+            not_checked.append("Whether stored tokens are in the traffic: app_collect must save the app's files first")
+        else:
+            not_checked.append("Whether tokens in the keychain are in the traffic: only files were compared")
+        if privacy.others:
+            names = ", ".join(sorted(privacy.others)[:20])
+            not_checked.append(
+                f"Known trackers that were not named as hosts of the app, and may be of another: {names}"
+            )
+        not_checked += trouble_with_files[:50]
         documents = self._describe(session, machine, apis, not_checked)
         endpoints = [row for host in sorted(apis) for row in apis[host].rows()]
         controls = {"MASVS-NETWORK-1", "MASVS-AUTH-1", "MASVS-STORAGE-2", "MASVS-PRIVACY-1"} if seen else set()
+        controls |= {"MASVS-PRIVACY-2"} if seen else set()
+        controls |= {"MASVS-PRIVACY-3"} if seen and manifests else set()
+        controls |= {"MASVS-STORAGE-1"} if seen and values else set()
         if own or blocked:
             controls.add("MASVS-NETWORK-2")
         entry = {
@@ -371,6 +458,7 @@ class Traffic:
             "blocked": blocked,
             "endpoints": endpoints[:1000],
             "graphql": list(operations.values())[:_MAX_OPERATIONS],
+            "trackers": list(privacy.trackers.values()),
             "documents": documents,
             "controls_checked": sorted(controls),
             "not_checked": not_checked,
@@ -396,6 +484,9 @@ class Traffic:
             "endpoints": kept_endpoints,
             "endpoints_total": len(endpoints),
             "graphql": fit(entry["graphql"], 4000),
+            "trackers": fit(entry["trackers"], 4000),
+            "trackers_of_unnamed_hosts": fit([{"host": h, "service": s} for h, s in privacy.others.items()], 4000),
+            "stored_values_compared": len(values),
             "openapi_files": documents,
             "not_checked": not_checked[:50],
             "note": "These are leads, not findings. Open the requests with traffic_read, then record what matters with "
@@ -471,6 +562,28 @@ class Traffic:
         if len(ordered) > _MAX_DOCUMENTS:
             not_checked.append(f"OpenAPI files for {len(ordered) - _MAX_DOCUMENTS} hosts with fewer requests")
         return files
+
+
+def _has_status(exchange: Exchange, wanted: str) -> bool:
+    if exchange.status is None or wanted == "none":
+        return exchange.status is None and wanted == "none"
+    return str(exchange.status) == wanted or wanted.endswith("xx") and str(exchange.status)[0] == wanted[0]
+
+
+def _places(exchange: Exchange, text: str, look_in: str) -> list[Row]:
+    """Where a text stands in a request. Only looks at what traffic_read would show, so it cannot guess a secret."""
+    wanted, out = text.casefold(), []
+    for part, message in (("sent", exchange.request), ("answer", exchange.response)):
+        shown = [(f"{part}, header", line) for line in clean_headers(message.headers)] if look_in != "bodies" else []
+        if look_in != "headers" and (body := clean_body(message)):
+            shown.append((f"{part}, body", body))
+        for place, line in shown:
+            # Lower case can have another length than the text, so the place is looked up in the text itself first.
+            index = line.find(text) if text in line else line.casefold().find(wanted)
+            if index >= 0:
+                start = max(0, index - _AROUND)
+                out.append({"place": place, "text": line[start : index + len(text) + _AROUND]})
+    return out
 
 
 def _in_scope(notice: Notice, wanted: list[str]) -> bool:

@@ -139,10 +139,11 @@ def test_privacy_manifest_uses_apples_key():
         ({"exp": NOW + 30 * 86400, "iat": NOW}, None, {"JWT-LONG-LIFE"}),
         ({"exp": NOW + 60, "password": SECRET}, None, {"JWT-SENSITIVE-CONTENT"}),
         ({"role": "anon"}, None, set()),
+        ({"exp": NOW + 60, "aud": ""}, None, {"JWT-NO-ISSUER"}),
     ],
 )
 def test_tokens(content: dict, header: dict | None, expected: set[str]):
-    text = token(content, header)
+    text = token({"iss": "a", "aud": "b"} | content, header)
     hits = list(checks.check_token(text, "x", NOW))
     assert rules(hits) == expected
     assert SECRET not in str(hits) and text not in str(hits)
@@ -173,6 +174,7 @@ def test_secrets_are_found_and_never_quoted():
         "SECRET-COGNITO-CLIENT",
         "SECRET-SUPABASE-SERVICE",
         "JWT-SENSITIVE-CONTENT",
+        "JWT-NO-ISSUER",
     }
     for hidden in (SECRET, "AKIAABCDEFGHIJKLMNOP", "a" * 35, service):
         assert hidden not in str(hits)

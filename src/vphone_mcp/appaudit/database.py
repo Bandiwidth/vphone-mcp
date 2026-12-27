@@ -124,6 +124,20 @@ def token_columns(connection: sqlite3.Connection, tables: list[dict[str, Any]]) 
                 yield table["name"], column["name"]
 
 
+def texts(connection: sqlite3.Connection, tables: list[dict[str, Any]], rows: int) -> Iterator[tuple[str, str, str]]:
+    """Table, column and text of the first rows, as they are. For comparing inside this server, never to show."""
+    connection.set_authorizer(_guard(hide=False))
+    for table in tables:
+        for column in table.get("columns", []) if table["type"] == "table" else ():
+            value = _quoted(column["name"])
+            cells = f"SELECT {value} FROM {_quoted(table['name'])} WHERE length({value}) BETWEEN 16 AND 65536 LIMIT ?"  # noqa: S608
+            try:
+                found = connection.execute(cells, (rows,)).fetchall()
+            except sqlite3.Error:
+                continue
+            yield from ((table["name"], column["name"], cell) for (cell,) in found if isinstance(cell, str))
+
+
 def _cell(value: Any) -> Any:
     if isinstance(value, bytes):
         return f"<{len(value)} bytes>"

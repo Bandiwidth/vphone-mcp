@@ -8,6 +8,7 @@ import posixpath
 import re
 import secrets
 from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -22,7 +23,7 @@ from ..phone import Phone
 from ..redact import redact, redact_text
 from ..session import Session
 from ..tools import Tools, fit, page_rows
-from . import checks, collect, database, package, program, report, stored
+from . import checks, collect, database, package, program, report, stored, tokens
 from .ledger import COVERAGE, STATUSES, TEXT_FIELDS, Ledger, compare, leads_of, missing_fields, now
 from .rules import CONTROLS, RULES, SEVERITIES
 
@@ -473,6 +474,43 @@ class Audits:
             out.append(f"Results beyond the limit of {_MAX_LEADS}")
         return out + problems[:200]
 
+    def stored_tokens(self, ledger: Ledger) -> tuple[dict[str, tuple[str, str, Row]], list[str]]:
+        """Values in the app's saved files that could be tokens, each with where it is, and what could not be read."""
+        session = ledger.session
+        newest = {row["source"]: row for row in session.artifacts(ledger.machine)}
+        found: dict[str, tuple[str, str, Row]] = {}
+        problems = []
+        for source, label, in_app in _files_of(ledger.app, newest):
+            if in_app:
+                continue
+            row = newest[source]
+            try:
+                for place, value in self._values_of(session, newest, row):
+                    if len(found) >= tokens.MAX_VALUES:
+                        return found, [*problems, "Stored values beyond the limit of the comparison with the traffic"]
+                    found.setdefault(value, (label, place, row))
+            except PhoneError as error:
+                problems.append(f"{redact_text(label)}, for the comparison with the traffic: {error.message}")
+        return found, problems
+
+    def _values_of(self, session: Session, newest: dict[str, Row], row: Row) -> Iterator[tuple[str, str]]:
+        path = session.locate(row)
+        if _is_sqlite(path):
+            with self._opened(session, newest, row) as (connection, _):
+                yield from tokens.in_database(connection, database.overview(connection)["tables"])
+            return
+        if path.stat().st_size > collect.MAX_FILE_BYTES:
+            raise PhoneError("file_too_large", "too large for the checks")
+        data = path.read_bytes()
+        if data[:4] == b"cook":
+            yield from tokens.in_cookies(stored.read_cookies(data))
+            return
+        kind, value = read_document(data)
+        if kind == "text":
+            yield from (("text", found) for found in tokens.in_text(value))
+        elif kind != "binary":
+            yield from tokens.in_value(value)
+
     def program_search(
         self, machine: str, bundle_id: str, text: str, offset: int, limit: int, session_id: str | None
     ) -> Row:
@@ -525,7 +563,9 @@ class Audits:
         }
 
     @staticmethod
-    def _look_into(session: Session, newest: dict[str, Row], row: Row, sql: str | None, limit: int) -> Row:
+    @contextmanager
+    def _opened(session: Session, newest: dict[str, Row], row: Row) -> Iterator[tuple[Any, bool]]:
+        """A connection to a copy of a saved database, and whether its WAL file is part of it."""
         path = session.locate(row)
         if not _is_sqlite(path):
             raise PhoneError("not_a_database", "This file is not a readable SQLite database. It may be encrypted.")
@@ -536,12 +576,17 @@ class Audits:
         wal = session.locate(wal_row) if wal_row and _number(wal_row) > _number(row) else None
         workspace = session.kind_folder(row["machine"], "audits") / f".work-{secrets.token_hex(6)}"
         with database.opened(path, wal, workspace) as connection:
+            yield connection, wal is not None
+
+    @classmethod
+    def _look_into(cls, session: Session, newest: dict[str, Row], row: Row, sql: str | None, limit: int) -> Row:
+        with cls._opened(session, newest, row) as (connection, has_wal):
             if sql is not None:
                 found = database.query(connection, sql, limit)
             else:
                 found = database.overview(connection)
                 found["token_columns"] = list(database.token_columns(connection, found["tables"]))
-        return found | {"includes_wal": wal is not None}
+        return found | {"includes_wal": has_wal}
 
     # MARK: Findings and coverage
 
