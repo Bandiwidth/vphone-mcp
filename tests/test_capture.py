@@ -366,6 +366,10 @@ def test_the_phone_is_not_stopped_or_saved_during_a_capture(nat: Setup):
 def test_a_program_that_fails(setup: Setup, fail: str):
     setup.system.fail = fail
     error = error_of(setup.captures.capture_start, "alpha", 10)
+    # capture_start can return while the keeper is still restoring state.
+    for _, thread in setup.launcher.keepers.values():
+        thread.join(20)
+        assert not thread.is_alive()
     if fail == "config" and setup.open:
         # Putting the setting back needs the same command, so it is left to do, and said.
         assert setup.captures.capture_status("alpha")["state"] == "cleanup_needed"
