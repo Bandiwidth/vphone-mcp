@@ -141,11 +141,11 @@ def _pause(behaviour: dict[str, Any], verb: str) -> None:
 _MAC: dict[str, tuple[set[str], set[str]]] = {
     "launch": ({"--timeout"}, {"--detach", "--headless"}),
     "stop": (set(), set()),
-    "create": ({"--iphone-version", "--iphone-build", "--device"}, set()),
+    "create": ({"--iphone-version", "--iphone-build", "--device", "--cpu"}, set()),
     "delete": (set(), {"--force"}),
     "info": (set(), {"--json"}),
     "config": (
-        {"--network", "--intercept"},
+        {"--network", "--intercept", "--cpu"},
         {"--no-intercept", "--intercept-block-quic", "--no-intercept-block-quic"},
     ),
     "snapshot create": (set(), set()),
@@ -268,7 +268,7 @@ def _mitmdump(arguments: list[str], behaviour: dict[str, Any]) -> None:
 
 
 def _launcher(arguments: list[str], behaviour: dict[str, Any], state: Path) -> None:
-    options, _ = _parse(arguments, {"-VM", "-Vsock"}, {"-Stop"})
+    options, _ = _parse(arguments, {"-VM", "-Vsock", "-Smp"}, {"-Stop"})
     folder = Path(options["-VM"])
     record = _start_record(state, folder)
     if "-Stop" in options:
@@ -285,7 +285,7 @@ def _launcher(arguments: list[str], behaviour: dict[str, Any], state: Path) -> N
 def _maker(arguments: list[str], behaviour: dict[str, Any]) -> None:
     from .http_guest import FAKE_ECID
 
-    options, _ = _parse(arguments, {"-Destination", "-Device", "-Log"}, set())
+    options, _ = _parse(arguments, {"-Destination", "-Device", "-Smp", "-Log"}, set())
     folder, log = Path(options["-Destination"]), Path(options["-Log"])
     work = folder / ".make"
     log.write_bytes(b"\xef\xbb\xbfPROGRESS Making a phone takes about 15 minutes.\r\n")

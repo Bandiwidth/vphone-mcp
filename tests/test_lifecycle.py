@@ -225,6 +225,40 @@ def test_program_settings():
 # MARK: Exact command lines
 
 
+def test_processors_reach_the_programs(setup: Setup):
+    setup.lifecycle.machine_start("alpha", False, 2)
+    setup.lifecycle.machine_create("fresh", *setup.new, 4)
+    assert setup.finish("fresh")["state"] == "succeeded"
+    calls = setup.system.calls
+    if setup.is_mac:
+        config, launch, create = calls
+        assert config[1:5] == ["vm", "config", "--cpu", "2"] and launch[2] == "launch" and "--cpu" not in launch
+        assert create[create.index("--cpu") + 1] == "4"
+    else:
+        start, make = calls
+        assert start[-2:] == ["-Smp", "2"] and make[make.index("-Smp") + 1] == "4"
+    assert [row["target"].get("processors") for row in setup.audit() if row["event"] == "attempt"] == [2, 4]
+
+
+@pytest.mark.parametrize("count", [0, 1, 9, -2, True, "2", 2.0])
+def test_odd_numbers_of_processors_are_refused(setup: Setup, count):
+    assert code_of(setup.lifecycle.machine_start, "alpha", False, count) == "invalid_request"
+    assert code_of(setup.lifecycle.machine_create, "fresh", *setup.new, count) == "invalid_request"
+    assert setup.system.calls == []
+
+
+def test_a_running_mac_phone_keeps_its_processors(mac: Setup):
+    mac.set_running()
+    assert code_of(mac.lifecycle.machine_start, "alpha", False, 2) == "machine_running"
+    assert mac.system.calls == []
+
+
+def test_a_phone_is_not_started_when_its_processors_cannot_be_saved(mac: Setup):
+    mac.system.behave(fail="config")
+    assert code_of(mac.lifecycle.machine_start, "alpha", False, 2) == "command_failed"
+    assert [call[2] for call in mac.system.calls] == ["config"]
+
+
 def test_mac_command_lines(mac: Setup):
     life, cli = mac.lifecycle, str(mac.tmp / "p" / "vphone-cli")
     root = ("--library-root", str(mac.library), "--")

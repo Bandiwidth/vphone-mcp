@@ -33,6 +33,7 @@ class CreateRequest:
     device: str | None = None
     ios_version: str | None = None
     ios_build: str | None = None
+    processors: int | None = None
 
 
 @dataclass(frozen=True)
@@ -47,7 +48,10 @@ class Backend(Protocol):
 
     def require_ready(self) -> None: ...
 
-    def start(self, name: str, headless: bool) -> Command: ...
+    def start(self, name: str, headless: bool, processors: int | None = None) -> Command: ...
+
+    def before_start(self, name: str, processors: int | None) -> None:
+        """What must be saved for the machine first. Runs only after the audit log has the attempt."""
 
     def stop(self, name: str) -> Command: ...
 
@@ -67,6 +71,14 @@ class Backend(Protocol):
 
 def not_offered(what: str, why: str) -> PhoneError:
     return PhoneError("not_supported", f"{what} is not supported on this kind of phone.", hint=why)
+
+
+def _check_processors(count: int | None) -> tuple[str, ...]:
+    if count is None:
+        return ()
+    if type(count) is not int or not 2 <= count <= 8:
+        raise PhoneError("invalid_request", "Give 2 to 8 processors.")
+    return (str(count),)
 
 
 def _require_rights(system: System) -> None:
@@ -124,10 +136,18 @@ class MacBackend:
         argv = [str(self.cli), "vm", *verb, *options, "--library-root", str(self._machines.library), "--", *names]
         return lambda _: argv
 
-    def start(self, name: str, headless: bool) -> Command:
+    def start(self, name: str, headless: bool, processors: int | None = None) -> Command:
         self._machines.folder(name)
+        if _check_processors(processors):
+            self.require_not_running(name)
         options = ("--detach", "--timeout", "300", *(("--headless",) if headless else ()))
         return self._command("launch", options=options, names=(name,))
+
+    def before_start(self, name: str, processors: int | None) -> None:
+        # `vm launch` takes no number of processors. It uses the one saved for the machine.
+        if count := _check_processors(processors):
+            command = self._command("config", options=("--cpu", *count), names=(name,))
+            self._ask(command, "save the number of processors")
 
     def stop(self, name: str) -> Command:
         self._machines.folder(name)
@@ -183,6 +203,8 @@ class MacBackend:
             if not pattern.fullmatch(value):
                 raise PhoneError("invalid_request", f"{value!r} is not a value for {option.removeprefix('--')}.")
             options += [option, value]
+        if count := _check_processors(request.processors):
+            options += ["--cpu", *count]
         library = self._machines.library
         if os.path.lexists(library / name):
             raise PhoneError("already_exists", f"There already is a machine named {name}. It was not touched.")
@@ -315,9 +337,10 @@ class WindowsBackend:
         policy = ("-NoProfile", "-ExecutionPolicy", "Bypass")
         return [str(powershell), *policy, "-File", str(self.app / script), *arguments]
 
-    def start(self, name: str, headless: bool) -> Command:
+    def start(self, name: str, headless: bool, processors: int | None = None) -> Command:
         if headless:
             raise not_offered("Starting without a window", self._WHY)
+        count = _check_processors(processors)
         folder, port = self._machines.folder(name), self._machines.windows[name].port
         if not self._system.port_free(port):
             started = has_record(self._machines.windows_running, folder, port)
@@ -327,8 +350,12 @@ class WindowsBackend:
                 hint="machine_status shows whether the phone answers. Otherwise another program or phone has the port.",
             )
         # The port is given, because vphone-windows would else take the next free one, which this server may not use.
-        argv = self._script("vphone.ps1", "-VM", str(folder), "-Vsock", str(port))
+        options = ("-Smp", *count) if count else ()
+        argv = self._script("vphone.ps1", "-VM", str(folder), "-Vsock", str(port), *options)
         return lambda _: argv
+
+    def before_start(self, name: str, processors: int | None) -> None:
+        pass
 
     def stop(self, name: str) -> Command:
         argv = self._script("vphone.ps1", "-Stop", "-VM", str(self._machines.folder(name)))
@@ -402,10 +429,15 @@ class WindowsBackend:
             "free_memory_gib": round(memory / GIB, 1),
         }
 
-        # Only these three. Several other parameters would switch the maker to WSL.
+        count = _check_processors(request.processors)
+        options = ("-Smp", *count) if count else ()
+
+        # Only these. Several other parameters would switch the maker to WSL.
         def command(job: Path) -> list[str]:
             log = str(job / self._LOG)
-            return self._script("vphone-make.ps1", "-Destination", str(folder), "-Device", device, "-Log", log)
+            return self._script(
+                "vphone-make.ps1", "-Destination", str(folder), "-Device", device, *options, "-Log", log
+            )
 
         return Creation(command, facts, warnings)
 

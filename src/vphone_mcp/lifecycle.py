@@ -102,6 +102,8 @@ class Lifecycle:
 
     def _carry_out(self, tool: str, tier: str, machine: str, kind: str, command: Command, **target: Any) -> Any:
         with self._audit.action(tool, tier, machine, **target) as result:
+            if kind == START:
+                self._backend(machine).before_start(machine, target.get("processors"))
             view = self._run(machine, kind, command, self.WAIT)
             if view["state"] == "running":
                 result["outcome"] = "still_running"
@@ -115,11 +117,12 @@ class Lifecycle:
 
     # MARK: Start, stop and create
 
-    def machine_start(self, machine: str, headless: bool) -> dict[str, Any]:
+    def machine_start(self, machine: str, headless: bool, processors: int | None = None) -> dict[str, Any]:
         backend = self._backend(machine, CHANGE)
         backend.require_ready()
-        command = backend.start(machine, headless)
-        view = self._carry_out("machine_start", "change", machine, START, command, headless=headless)
+        command = backend.start(machine, headless, processors)
+        target = {"headless": headless} | ({"processors": processors} if processors else {})
+        view = self._carry_out("machine_start", "change", machine, START, command, **target)
         view.setdefault("next", "iOS can need minutes until it answers. Ask with machine_status.")
         return view
 
@@ -135,12 +138,19 @@ class Lifecycle:
         return self._carry_out("machine_stop", "change", machine, STOP, backend.stop(machine))
 
     def machine_create(
-        self, machine: str, device: str | None, ios_version: str | None, ios_build: str | None
+        self,
+        machine: str,
+        device: str | None,
+        ios_version: str | None,
+        ios_build: str | None,
+        processors: int | None = None,
     ) -> dict[str, Any]:
         backend = self._backend(machine, CHANGE)
         backend.require_ready()
-        creation = backend.create(machine, CreateRequest(device, ios_version, ios_build))
+        creation = backend.create(machine, CreateRequest(device, ios_version, ios_build, processors))
         target = {"device": device, "ios_version": ios_version, "ios_build": ios_build}
+        if processors:
+            target["processors"] = processors
         with self._audit.action("machine_create", "change", machine, **target) as result:
             view = self._run(machine, CREATE, creation.command, self.CREATE_WAIT)
             if view["state"] == "running":
