@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 import os
 import threading
+import time
 from collections import OrderedDict
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +19,7 @@ from . import (
     PINNED_WINDOWS_VPHONED_VERSION,
     __version__,
     catalog,
+    ocr,
 )
 from .documents import read_document
 from .driver import PATIENCE
@@ -26,14 +29,19 @@ from .machines import ENV_ALLOWED, ENV_WINDOWS, Machines
 from .permissions import ACTION_METHODS, Permissions
 from .phone import READ_ONLY_METHODS, Phone
 from .redact import MARK, redact, redact_text
+from .screen import Screens, clear_errors, lacks_positions, lock_state, no_positions
 from .session import Session
+from .support import platforms
 
 MAX_REPLY_CHARS = 60_000
 MAX_READ_BYTES = 16 << 20
 MAX_PULL_BYTES = 512 << 20
-MAX_IMAGE_BYTES = 5 << 20
+_POLL_SECONDS = 1.0
 
 _SELECTOR = ("text", "identifier", "role", "match")
+
+# Reads the text in a saved image, or returns None where this computer cannot.
+ReadImage = Callable[[Path], list[dict[str, Any]] | None]
 
 # The vphoned methods behind each tool, with the params it sends and the result fields it relies on.
 # The contract test checks all of this against the pinned catalog.
@@ -62,8 +70,30 @@ TOOL_METHODS: dict[str, dict[str, tuple[tuple[str, ...], tuple[str, ...]]]] = {
             ),
         ),
     },
+    "screenshot (for touches)": {
+        "device.info": ((), ("lock",)),
+        "display.orientation": ((), ("degrees", "fold_angle")),
+    },
+    "screen_element": {"ui.element_at": (("x", "y"), ("element",))},
+    "screen_tap": {
+        "device.info": ((), ("lock",)),
+        "display.orientation": ((), ("degrees", "fold_angle")),
+        "input.touch_sequence": (("events", "normalized"), ("finger_down",)),
+    },
+    "screen_swipe": {
+        "device.info": ((), ("lock",)),
+        "display.orientation": ((), ("degrees", "fold_angle")),
+        "input.touch_sequence": (("events", "normalized"), ("finger_down",)),
+    },
+    "screen_auto_lock": {
+        "display.auto_lock": ((), ("auto_lock_seconds",)),
+        "display.auto_lock.set": (("seconds",), ()),
+    },
     "screen_text (tree)": {
-        "ui.tree": (("max_elements", "visible_only", "clickable_only"), ("elements", "count", "truncated")),
+        "ui.tree": (
+            ("max_elements", "visible_only", "clickable_only", "nested", "timeout_ms"),
+            ("elements", "count", "truncated", "roots", "status"),
+        ),
     },
     "screen_text (ocr)": {"ui.ocr": (("min_confidence",), ("blocks", "count", "engine"))},
     "apps_list": {
@@ -95,6 +125,7 @@ TOOL_METHODS: dict[str, dict[str, tuple[tuple[str, ...], tuple[str, ...]]]] = {
     "ui_wait": {
         "ui.wait": (_SELECTOR + ("timeout_ms",), ("found", "element", "waited_ms")),
         "ui.wait_gone": (_SELECTOR + ("timeout_ms",), ("disappeared", "waited_ms")),
+        "ui.tree": (("max_elements", "nested", "timeout_ms"), ("roots", "status", "truncated")),
     },
     "ui_tap": {
         "ui.wait": (_SELECTOR + ("index", "timeout_ms"), ("found", "element")),
@@ -205,12 +236,30 @@ def selector(text: str | None, identifier: str | None, role: str, match: str) ->
     return name | {"role": role, "match": match}
 
 
-def _image_type(data: bytes) -> str | None:
-    if data.startswith(b"\xff\xd8\xff"):
-        return "jpeg"
-    if data.startswith(b"\x89PNG\r\n\x1a\n"):
-        return "png"
-    return None
+def _nested(phone: Phone) -> tuple[list[dict[str, Any]], bool, dict[str, Any]]:
+    """What is in the app in front, from a list without verified positions, and whether that list is complete."""
+    result = phone.call("ui.tree", {"nested": True, "max_elements": 2000, "timeout_ms": 10000})
+    rows: list[dict[str, Any]] = []
+    waiting = [(node, 0) for node in reversed(page_rows(result, "roots"))]
+    while waiting:
+        node, depth = waiting.pop()
+        if not isinstance(node, dict):
+            continue
+        # The phone's own positions here are not checked by it, so they are left out.
+        if row := {k: node[k] for k in ("label", "identifier", "role") if isinstance(node.get(k), str) and node[k]}:
+            rows.append(row | {"depth": depth})
+        waiting += [(child, depth + 1) for child in reversed(page_rows(node, "children"))]
+    if not rows and result.get("status") != "complete":
+        raise no_positions("Nothing can be read by name here.")
+    return rows, result.get("status") == "complete" and result.get("truncated") is not True, result
+
+
+def _fits(row: dict[str, Any], text: str | None, identifier: str | None, role: str, match: str) -> bool:
+    wanted = (identifier or text or "").casefold()
+    names = ("identifier", "label") if identifier else ("label", "identifier")
+    texts = [str(row.get(name, "")).casefold() for name in names]
+    right_role = role == "element" or str(row.get("role", "")).casefold() == role.casefold()
+    return right_role and any(wanted == t if match == "exact" else wanted in t for t in texts)
 
 
 def _jsonable(value: Any) -> Any:
@@ -226,9 +275,11 @@ def _jsonable(value: Any) -> Any:
 
 
 class Tools:
-    def __init__(self, machines: Machines, session: Session) -> None:
+    def __init__(self, machines: Machines, session: Session, *, read_image: ReadImage = ocr.read_image) -> None:
         self.machines = machines
         self.session = session
+        self.screens = Screens(session)
+        self._read_image = read_image
         self._texts: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
         self._texts_lock = threading.Lock()
 
@@ -239,6 +290,7 @@ class Tools:
         return {
             "server_version": __version__,
             "read_only": self.machines.permissions == Permissions(),
+            "platforms": platforms(),
             "pinned_vphone": {"version": PINNED_VPHONE_VERSION, "commit": PINNED_VPHONE_COMMIT},
             "pinned_vphone_windows": {
                 "version": PINNED_WINDOWS_VERSION,
@@ -260,15 +312,19 @@ class Tools:
         status: dict[str, Any] = {
             "machine": machine,
             "connection": phone.driver.kind,
+            "support": phone.driver.support,
             "vphone_version": version,
             "pinned_version": phone.driver.pinned_version,
             "matches_pinned_version": None if version is None else version == phone.driver.pinned_version,
         }
         try:
-            phone.ping()
+            unwell = phone.ping()
         except PhoneError as error:
             return status | {"reachable": False, "problem": error.to_dict()}
         status["reachable"] = True
+        if unwell:
+            note = "The phone answers, but its own health check does not finish. The other tools can still work."
+            status["health"] = unwell.to_dict() | {"note": note}
         try:
             live = set(phone.methods(refresh=True))
         except PhoneError as error:
@@ -334,57 +390,99 @@ class Tools:
 
     # MARK: Screen
 
-    def screenshot(self, machine: str, full_resolution: bool) -> tuple[dict[str, Any], bytes | None, str | None]:
-        phone = self.machines.phone(machine)
-        path = self.session.new_file(machine, "screenshots", f"screen{phone.driver.image_suffix}")
-        capture = phone.screenshot(path)
-        artifact = self.session.record(path, machine=machine, tool="screenshot", source="screen")
-        image = capture.preview
-        note = None
-        if full_resolution or image is None or _image_type(image) is None:
-            image = path.read_bytes() if artifact["size"] <= MAX_IMAGE_BYTES else capture.preview
-            if artifact["size"] > MAX_IMAGE_BYTES:
-                note = "The full image is too large to attach. It is saved at the artifact path."
-        kind = _image_type(image) if image else None
-        meta = {
-            "machine": machine,
-            "width": capture.width,
-            "height": capture.height,
-            **(capture.details or {}),
-            "attached": "none" if kind is None else "preview" if image is capture.preview else "full",
-            "artifact": artifact,
-        }
-        if note:
-            meta["note"] = note
-        return meta, image if kind else None, kind
+    def screenshot(
+        self, machine: str, full_resolution: bool, grid: bool = False
+    ) -> tuple[dict[str, Any], bytes | None, str | None]:
+        meta, shown = self.screens.take(self.machines.phone(machine), full=full_resolution, grid=grid)
+        return meta, shown.data if shown else None, shown.kind if shown else None
 
     def screen_text(
         self, machine: str, mode: str, max_elements: int, visible_only: bool, clickable_only: bool
     ) -> dict[str, Any]:
         phone = self.machines.phone(machine)
-        if mode == "ocr":
-            result = phone.call("ui.ocr")
-            rows, extra = page_rows(result, "blocks"), pick(result, ("count", "engine"))
-        else:
-            result = phone.call(
-                "ui.tree",
-                {
-                    "max_elements": max_elements,
-                    "visible_only": visible_only or None,
-                    "clickable_only": clickable_only or None,
-                },
-            )
-            rows, extra = page_rows(result, "elements"), pick(result, ("count", "truncated", "foreground_after"))
-            if "foreground_after" in extra:
-                extra["foreground_after"] = in_front(extra["foreground_after"])
+        with clear_errors(phone):
+            if mode == "ocr":
+                return self._recognized(phone)
+            params = {
+                "max_elements": max_elements,
+                "visible_only": visible_only or None,
+                "clickable_only": clickable_only or None,
+            }
+            try:
+                result = phone.call("ui.tree", params)
+            except PhoneError as error:
+                if not lacks_positions(error):
+                    raise
+                return self._without_positions(phone, max_elements)
+        extra = pick(result, ("count", "truncated", "foreground_after"))
+        if "foreground_after" in extra:
+            extra["foreground_after"] = in_front(extra["foreground_after"])
+        return self._screen_rows(machine, mode, extra, page_rows(result, "elements"))
+
+    @staticmethod
+    def _screen_rows(machine: str, mode: str, extra: dict[str, Any], rows: list[Any]) -> dict[str, Any]:
         clean = [clean_element(row) for row in rows]
         kept = fit(clean)
+        left_out = len(clean) - len(kept)
+        return {"machine": machine, "mode": mode, **redact(extra), "items": kept, "omitted_from_reply": left_out}
+
+    def _without_positions(self, phone: Phone, max_elements: int) -> dict[str, Any]:
+        try:
+            rows, complete, result = _nested(phone)
+        except PhoneError as error:
+            if error.code == "phone_unavailable":
+                raise no_positions("Nothing can be read by name here.") from None
+            raise
+        note = (
+            "This phone gives no verified positions, so these come without. Things outside the visible part are in "
+            "the list, too, and the filters were not used. To tap one: mode=ocr or a screenshot, then screen_tap."
+        )
+        extra = {"count": len(rows), "truncated": not complete or len(rows) > max_elements, "note": note}
+        if "foreground_after" in result:
+            extra["foreground_after"] = in_front(result["foreground_after"])
+        return self._screen_rows(phone.name, "tree", extra, rows[:max_elements])
+
+    def _recognized(self, phone: Phone) -> dict[str, Any]:
+        """Text with its place in a new screenshot, read on this computer. Otherwise the phone's own, if it can."""
+        meta, shown = self.screens.take(phone)
+        try:
+            lines = self._read_image(Path(meta["artifact"]["path"])) if shown else None
+        except PhoneError:
+            lines = None
+        if lines is None or shown is None:
+            result = phone.call("ui.ocr")
+            extra = pick(result, ("count", "engine")) | {"note": "Read by the phone. Its positions fit no screenshot."}
+            return self._screen_rows(phone.name, "ocr", extra, page_rows(result, "blocks"))
+        rows = [
+            {
+                "text": line["text"],
+                "x": round((line["x"] + line["width"] / 2) * shown.width),
+                "y": round((line["y"] + line["height"] / 2) * shown.height),
+                "width": round(line["width"] * shown.width),
+                "height": round(line["height"] * shown.height),
+            }
+            for line in lines
+        ]
+        names = ("screenshot_id", "not_for_touches", "screen", "artifact")
+        note = "x and y are the middle of each text, for screen_tap with this screenshot_id. Small text can be missed."
+        extra = pick(meta, names) | {"count": len(rows), "engine": "this computer", "note": note}
+        return self._screen_rows(phone.name, "ocr", extra, rows)
+
+    def screen_element(self, machine: str, screenshot_id: str, x: float, y: float) -> dict[str, Any]:
+        """What the phone's accessibility names at a place in a screenshot."""
+        phone = self.machines.phone(machine)
+        picture = self.screens.find(phone, screenshot_id, (x, y))
+        if not picture.scale:
+            raise PhoneError("not_supported", "The phone did not say how its pixels and points fit together.")
+        across, down = picture.upright(x, y)
+        width, height = picture.full
+        point = {"x": across * width / picture.scale, "y": down * height / picture.scale}
+        with clear_errors(phone):
+            result = phone.call("ui.element_at", point)
         return {
             "machine": machine,
-            "mode": mode,
-            **redact(extra),
-            "items": kept,
-            "omitted_from_reply": len(clean) - len(kept),
+            "element": clean_element(result.get("element")),
+            "note": "This is what the phone names there now. Compare it with the screenshot.",
         }
 
     def ui_wait(
@@ -398,22 +496,59 @@ class Tools:
         seconds: float,
     ) -> dict[str, Any]:
         phone = self.machines.phone(machine)
-        params = selector(text, identifier, role, match) | {"timeout_ms": round(seconds * 1000)}
+        chosen = selector(text, identifier, role, match)
         method = "ui.wait_gone" if gone else "ui.wait"
-        try:
-            result = phone.call(method, params, timeout=seconds + PATIENCE)
-        except PhoneError as error:
-            if error.code not in ("phone_not_found", "phone_timeout"):
-                raise
-            result = {}
+        started = time.monotonic()
+        with clear_errors(phone):
+            try:
+                result = phone.call(method, chosen | {"timeout_ms": round(seconds * 1000)}, timeout=seconds + PATIENCE)
+            except PhoneError as error:
+                if lacks_positions(error):
+                    until = started + seconds
+                    return self._wait_without_positions(phone, text, identifier, role, match, gone, until)
+                if error.code not in ("phone_not_found", "phone_timeout"):
+                    raise
+                result = {}
         reply = {
             "machine": machine,
             "waited_for": "gone" if gone else "shown",
             "happened": result.get("disappeared" if gone else "found") is True,
         }
+        if not reply["happened"] and (state := lock_state(phone)) and any(state.values()):
+            reply["screen"] = state
         if not gone and isinstance(result.get("element"), dict) and result["element"]:
             reply["element"] = clean_element(result["element"])
         return reply | pick(result, ("waited_ms",))
+
+    @staticmethod
+    def _wait_without_positions(
+        phone: Phone, text: str | None, identifier: str | None, role: str, match: str, gone: bool, until: float
+    ) -> dict[str, Any]:
+        if role == "control":
+            raise no_positions("It cannot say what can be tapped either.")
+        while True:
+            try:
+                rows, complete, _ = _nested(phone)
+            except PhoneError as error:
+                if error.code == "phone_unavailable":
+                    raise no_positions("Nothing can be read by name here.") from None
+                raise
+            found = next((row for row in rows if _fits(row, text, identifier, role, match)), None)
+            # Missing from a list that was cut short is not gone.
+            happened = found is None and complete if gone else found is not None
+            if happened or time.monotonic() >= until:
+                break
+            time.sleep(min(_POLL_SECONDS, max(0.0, until - time.monotonic())))
+        note = "This phone gives no verified positions, so things outside the visible part count as shown, too."
+        reply = {
+            "machine": phone.name,
+            "waited_for": "gone" if gone else "shown",
+            "happened": happened,
+            "note": note,
+        }
+        if gone and found is None and not complete:
+            reply["note"] = f"{note} It was not found, but the list was cut short, so that is not certain."
+        return reply | ({"element": clean_element(found)} if found and not gone else {})
 
     # MARK: Apps
 
@@ -547,10 +682,16 @@ class Tools:
         artifact = self.session.record(path, machine=machine, tool="logs_capture", source="logs.syslog")
         clean = redact(entries)
         kept = fit(clean)
+        nothing = (
+            "No line arrived. That does not mean that nothing happened: the phone's agent may not be allowed to "
+            "listen, and it does not say so. Try once with 20 to 30 seconds and no filter while an app is opened. If "
+            "that is empty, too, this phone gives no logs. crashes_list still works."
+        )
         return {
             "machine": machine,
             **redact(pick(result, ("seconds", "source", "truncated"))),
             "count": len(entries),
+            **({} if entries else {"note": nothing}),
             "entries": kept,
             "omitted_from_reply": len(clean) - len(kept),
             "artifact": artifact,

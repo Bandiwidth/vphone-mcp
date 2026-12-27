@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import base64
-import binascii
 import json
 import os
 import shutil
@@ -18,6 +16,7 @@ from typing import Any
 from . import PINNED_VPHONE_VERSION
 from .driver import PATIENCE, Capture, dropped, guest_refusal, not_connected, reply_too_large, timed_out
 from .errors import PhoneError
+from .support import MAC
 
 MAX_REQUEST_BYTES = 1 << 20
 MAX_REPLY_BYTES = 16 << 20
@@ -88,6 +87,7 @@ def connect_unix(path: Path, timeout: float) -> socket.socket:
 
 class VphoneSocketDriver:
     kind = "vphone.sock"
+    support = MAC
     pinned_version = PINNED_VPHONE_VERSION
     image_suffix = ".png"
     tool_methods: dict[str, Any] = {}
@@ -109,15 +109,15 @@ class VphoneSocketDriver:
         return result
 
     def screenshot(self, destination: Path) -> Capture:
-        reply = self._request({"t": "screenshot", "path": str(destination), "format": "png"}, timeout=PATIENCE)
+        # Without the small image vphone would add to its answer, since it can lose large ones.
+        request = {"t": "screenshot", "path": str(destination), "format": "png", "screen": False}
+        reply = self._request(request, timeout=PATIENCE)
         self._require_file(destination)
         result = reply.get("result") if isinstance(reply.get("result"), dict) else {}
         screen = result.get("screen") if isinstance(result.get("screen"), dict) else {}
         details = {k: screen[k] for k in ("scale", "point_scale", "display_id") if k in screen}
         details["lossless"] = result.get("lossless") is True
-        return Capture(
-            destination, screen.get("width"), screen.get("height"), _decode_image(reply.get("image")), details
-        )
+        return Capture(destination, screen.get("width"), screen.get("height"), details)
 
     def pull(self, guest_path: str, destination: Path) -> int:
         self._request({"t": "pull", "path": guest_path, "local": str(destination)}, timeout=300)
@@ -178,15 +178,6 @@ class VphoneSocketDriver:
                 raise reply_too_large(self._max_reply_bytes)
             if end >= 0:
                 return bytes(buffer)
-
-
-def _decode_image(value: Any) -> bytes | None:
-    if not isinstance(value, str):
-        return None
-    try:
-        return base64.b64decode(value, validate=True)
-    except (binascii.Error, ValueError):
-        return None
 
 
 def _check(raw: bytes) -> dict[str, Any]:

@@ -13,6 +13,7 @@ from vphone_mcp.inbox import Inbox
 from vphone_mcp.machines import Machines, WindowsPhone
 from vphone_mcp.permissions import Permissions
 from vphone_mcp.phone import Phone
+from vphone_mcp.screen import Screens
 from vphone_mcp.session import Session
 from vphone_mcp.socket_driver import MAX_REPLY_BYTES, VphoneSocketDriver
 from vphone_mcp.tools import Tools
@@ -83,7 +84,8 @@ def session(tmp_path: Path) -> Session:
 
 @pytest.fixture
 def tools(machines: Machines, session: Session) -> Tools:
-    return Tools(machines, session)
+    # Without this computer's own text recognition, so that every computer gives the same results.
+    return Tools(machines, session, read_image=lambda path: None)
 
 
 @pytest.fixture
@@ -96,5 +98,6 @@ def inbox(tmp_path: Path) -> Inbox:
 
 
 @pytest.fixture
-def control(machines: Machines, session: Session, inbox: Inbox) -> Control:
+def control(machines: Machines, session: Session, inbox: Inbox, monkeypatch: pytest.MonkeyPatch) -> Control:
+    monkeypatch.setattr(Screens, "SETTLE", 0)
     return Control(machines, session, inbox)

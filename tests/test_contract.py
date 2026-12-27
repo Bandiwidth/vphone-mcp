@@ -9,7 +9,7 @@ import pytest
 
 from vphone_mcp import PINNED_VPHONE_VERSION, PINNED_WINDOWS_VPHONED_VERSION, catalog
 from vphone_mcp.appaudit.service import Audits
-from vphone_mcp.fake.guest import FakeGuest, make_ipa
+from vphone_mcp.fake.guest import FakeGuest, GuestRefusal, make_ipa
 from vphone_mcp.fake.http_guest import FakeHttpGuest
 from vphone_mcp.http_driver import VphonedHttpDriver
 from vphone_mcp.permissions import ACTION_METHODS, CHANGE, DESTROY, FORCED_CHANGES, SECRETS, Permissions
@@ -105,12 +105,26 @@ def permissions() -> Permissions:
     return Permissions(True, True, frozenset(SECRETS))
 
 
+def no_positions():
+    raise GuestRefusal("unavailable", "Cannot bind accessibility coordinates to a unique foreground scene")
+
+
 def test_tools_send_only_declared_params(tools, control, guest: FakeGuest):
     """Runs every tool, so a param missing from TOOL_METHODS cannot hide."""
     path = next(p for p in guest.files if p.endswith("welcome.txt"))
     tools.machine_status("alpha")
     tools.screen_text("alpha", "tree", 10, True, True)
     tools.screen_text("alpha", "ocr", 10, True, True)
+    for touch in (
+        lambda shot: tools.screen_element("alpha", shot, 10, 10),
+        lambda shot: control.screen_tap("alpha", shot, 10, 10, "tap", 1),
+        lambda shot: control.screen_swipe("alpha", shot, 10, 10, 10, 90, 0.2),
+    ):
+        touch(tools.screenshot("alpha", False)[0]["screenshot_id"])
+    control.screen_auto_lock("alpha", 0)
+    guest.overrides["ui.tree"] = lambda p: guest._ui_tree(p) if p.get("nested") else no_positions()
+    tools.screen_text("alpha", "tree", 10, True, True)
+    del guest.overrides["ui.tree"]
     tools.apps_list("alpha", "all", 1, "c1")
     tools.app_info("alpha", "com.example.demonotes")
     tools.app_foreground("alpha")
@@ -156,7 +170,8 @@ def test_tools_send_only_declared_params(tools, control, guest: FakeGuest):
     declared: dict[str, set[str]] = {}
     for _, name, params, _ in USES:
         declared.setdefault(name, set()).update(params)
-    sent = [r for r in guest.requests if r["t"] == "rpc"]
+    # The driver for vphone-windows takes its screenshots with a method of the phone.
+    sent = [r for r in guest.requests if r["t"] == "rpc" and r["method"] != "screen.screenshot"]
     assert {r["method"] for r in sent} == READ_ONLY_METHODS | set(ACTION_METHODS)
     for request in sent:
         extra = {"force"} if request["method"] in FORCED | {"apps.uninstall"} else set()
@@ -185,6 +200,9 @@ def test_fake_answers_have_the_published_fields(guest: FakeGuest):
         "input.type": {"text": "a"},
         "input.paste": {"text": "a"},
         "input.swipe": {"from": [1, 1], "to": [2, 2]},
+        "display.auto_lock.set": {"seconds": 0},
+        "input.touch_sequence": {"events": [{"phase": "down", "x": 0, "y": 0, "delay_ms": 0}], "normalized": True},
+        "ui.element_at": {"x": 1, "y": 1},
         "keychain.get": {"account": "demo@example.com"},
         "security.ca_install": {"pem": PEM, "force": True},
         "security.ca_remove": {"sha256": hashlib.sha256(b"\0\1\2").hexdigest(), "force": True},

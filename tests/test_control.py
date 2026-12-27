@@ -24,7 +24,20 @@ ALL = Permissions(True, True, frozenset(SECRETS))
 NOTES = "com.example.demonotes"
 WELCOME = f"{DEMO_DATA}/Documents/welcome.txt"
 
+
+def shot(control: Control, machine: str) -> str:
+    """The ID of a new screenshot, or any ID where the tool must refuse before it looks at it."""
+    try:
+        control.machines.permissions.require("change")
+        return control.screens.take(control.machines.phone(machine))[0]["screenshot_id"]
+    except PhoneError:
+        return "0123abcd"
+
+
 CHANGES: dict[str, Callable[[Control, str], object]] = {
+    "screen_tap": lambda c, m: c.screen_tap(m, shot(c, m), 123.25, 456.75, "tap", 1),
+    "screen_swipe": lambda c, m: c.screen_swipe(m, shot(c, m), 123.25, 456.75, 20, 20, 0.3),
+    "screen_auto_lock": lambda c, m: c.screen_auto_lock(m, 0),
     "ui_tap": lambda c, m: c.ui_tap(m, "New note", None, "control", "exact", None),
     "ui_tap_point": lambda c, m: c.ui_tap_point(m, 10, 10, "tap", 1),
     "ui_double_tap": lambda c, m: c.ui_tap_point(m, 10, 10, "double_tap", 1),
@@ -54,6 +67,9 @@ SECRET_READS: dict[str, Callable[[Control, str], object]] = {
     "keychain-value": lambda c, m: c.keychain_value(m, "genp", "demo@example.com", None, None, None),
 }
 METHODS = {
+    "screen_tap": "input.touch_sequence",
+    "screen_swipe": "input.touch_sequence",
+    "screen_auto_lock": "display.auto_lock.set",
     "ui_tap": "ui.tap_element",
     "ui_tap_point": "input.tap",
     "ui_double_tap": "input.double_tap",

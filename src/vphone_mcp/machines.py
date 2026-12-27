@@ -18,6 +18,7 @@ from .http_driver import VphonedHttpDriver
 from .permissions import Permissions
 from .phone import Phone
 from .socket_driver import VphoneSocketDriver
+from .support import MAC, WINDOWS
 
 ENV_ALLOWED = "VPHONE_MCP_ALLOWED_MACHINES"
 ENV_WINDOWS = "VPHONE_MCP_WINDOWS_PHONES"
@@ -201,7 +202,7 @@ class Machines:
     def listing(self) -> dict[str, Any]:
         rows: list[dict[str, Any]] = []
         for name, phone in self.windows.items():
-            row = {"name": name, "runs_on": "vphone-windows"}
+            row = {"name": name, "runs_on": "vphone-windows", "support": WINDOWS}
             try:
                 self.folder(name)
             except PhoneError as error:
@@ -210,20 +211,15 @@ class Machines:
             started = has_record(self.windows_running, phone.folder, phone.port)
             rows.append(row | {"state": "has_start_record" if started else "not_running", "vphone_version": None})
         for name in self._mac:
+            row = {"name": name, "runs_on": "vphone", "support": MAC}
             try:
                 folder = self.folder(name)
             except PhoneError as error:
-                rows.append({"name": name, "runs_on": "vphone", "state": error.code})
+                rows.append(row | {"state": error.code})
                 continue
             has_socket = os.path.lexists(folder / "vphone.sock")
-            rows.append(
-                {
-                    "name": name,
-                    "runs_on": "vphone",
-                    "state": "has_control_socket" if has_socket else "not_running",
-                    "vphone_version": self.bundle_version(name),
-                }
-            )
+            state = "has_control_socket" if has_socket else "not_running"
+            rows.append(row | {"state": state, "vphone_version": self.bundle_version(name)})
         hidden = 0
         if self.library.is_dir():
             hidden = sum(

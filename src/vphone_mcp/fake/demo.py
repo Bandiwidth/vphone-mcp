@@ -117,7 +117,8 @@ def build(data: Path, permissions: Permissions, *, delay: float = 1) -> Parts:
     lifecycle = Lifecycle(control, vphone_cli=cli, windows_app=app, system=system)
     launcher = ThreadLauncher(control, lifecycle, mitmdump, system)
     captures = Captures(control, lifecycle, mitmdump=mitmdump, system=system, launcher=launcher)
-    return Tools(machines, session), control, lifecycle, captures
+    # The text in the invented pictures comes from the invented phones, not from this computer.
+    return Tools(machines, session, read_image=lambda path: None), control, lifecycle, captures
 
 
 def main() -> None:

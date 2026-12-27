@@ -10,6 +10,7 @@ It opens no port: each connection is one end of an in-process socket pair.
 from __future__ import annotations
 
 import base64
+import functools
 import hashlib
 import io
 import json
@@ -72,13 +73,15 @@ def make_png(width: int, height: int, boxes: list[tuple[int, int, int, int, tupl
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", pixels) + chunk(b"IEND", b"")
 
 
-def _screen(scale: int) -> bytes:
+@functools.lru_cache
+def _screen(scale: int, sideways: bool = False) -> bytes:
     colors = [(52, 120, 246), (52, 199, 89), (255, 149, 0), (255, 59, 48), (175, 82, 222), (90, 200, 250)]
     boxes = [
         ((24 + (i % 4) * 90) * scale, (90 + (i // 4) * 110) * scale, 66 * scale, 66 * scale, colors[i % 6])
         for i in range(12)
     ]
-    return make_png(393 * scale, 852 * scale, boxes)
+    width, height = 393 * scale, 852 * scale
+    return make_png(height, width, boxes) if sideways else make_png(width, height, boxes)
 
 
 DEMO_DATA = "/private/var/mobile/Containers/Data/Application/DEMO-0001"
@@ -265,6 +268,9 @@ class FakeGuest:
         self.starting = False
         self.elements = _elements()
         self.screen = {"width": 393.0, "height": 852.0, "scale": 3.0, "locked": False, "screen_off": False}
+        # How far the interface is turned, clockwise in degrees. None is what a phone says that does not know it.
+        self.turned: int | None = 0
+        self.auto_lock = 60
         self.clipboard = "not-a-real-clipboard-secret"
         self.keychain = {("genp", "demo@example.com", "DemoNotes"): "not-a-real-keychain-secret"}
         self.typed = ""
@@ -365,17 +371,19 @@ class FakeGuest:
 
     def _screenshot(self, request: dict[str, Any]) -> dict[str, Any]:
         path = Path(request["path"])
-        path.write_bytes(_screen(3))
-        return {
+        sideways = self.turned in (90, 270)
+        path.write_bytes(_screen(3, sideways))
+        width, height = (2556, 1179) if sideways else (1179, 2556)
+        reply = {
             "ok": True,
             "path": str(path),
             "result": {
-                "screen": {"width": 1179, "height": 2556, "scale": 3, "point_scale": 3},
+                "screen": {"width": width, "height": height, "scale": 3, "point_scale": 3},
                 "lossless": True,
             },
-            # A real phone sends JPEG here. The standard library can only make PNG.
-            "image": base64.b64encode(_screen(1)).decode(),
         }
+        # A real phone sends JPEG here. The standard library can only make PNG.
+        return reply if request.get("screen") is False else reply | {"image": base64.b64encode(_screen(1)).decode()}
 
     def call(self, name: str, params: dict[str, Any]) -> dict[str, Any]:
         method = self.catalog.get(name)
@@ -459,7 +467,7 @@ class FakeGuest:
             "udid": self.udid,
             "battery": {"level": 80, "charging": False},
             "jailbreak": {"installed": False},
-            "lock": {"locked": False},
+            "lock": {"locked": self.screen["locked"], "screen_off": self.screen["screen_off"]},
             "screen": {"width": 1179, "height": 2556, "scale": 3},
             "storage": {"free_bytes": 40_000_000_000, "total_bytes": 64_000_000_000},
             "network": {"wifi": True},
@@ -599,6 +607,13 @@ class FakeGuest:
         return page | {"count": len(page["crashes"])}
 
     def _ui_tree(self, params: dict[str, Any]) -> dict[str, Any]:
+        if params.get("nested"):
+            children = [
+                {k: e[k] for k in ("label", "identifier", "role") if k in e} | {"children": []} for e in self.elements
+            ]
+            window = {"role": "window", "frame": [0, 0, 393, 852], "children": children}
+            answer = {"roots": [window], "status": "complete", "truncated": False, "action_eligible": False}
+            return answer | {"foreground_after": self._apps_foreground({})}
         elements = self.elements
         if params.get("visible_only"):
             elements = [e for e in elements if e["visible"]]
@@ -614,7 +629,38 @@ class FakeGuest:
     def _ui_ocr(self, _: dict[str, Any]) -> dict[str, Any]:
         return {"blocks": [{"text": "Demo Notes", "confidence": 0.98}], "count": 1, "engine": "fake"}
 
+    def _ui_element_at(self, params: dict[str, Any]) -> dict[str, Any]:
+        def distance(element: dict[str, Any]) -> float:
+            return abs(element["x"] - params["x"]) + abs(element["y"] - params["y"])
+
+        nearest = min(self.elements, key=distance)
+        return {"element": nearest, "source": "fake", "x": params["x"], "y": params["y"]}
+
     # MARK: Screen control
+
+    def _display_orientation(self, _: dict[str, Any]) -> dict[str, Any]:
+        return {"degrees": self.turned, "source": "fake"}
+
+    def _display_auto_lock(self, _: dict[str, Any]) -> dict[str, Any]:
+        return {"auto_lock_seconds": self.auto_lock, "lock_screen_minimum_seconds": 8, "never": self.auto_lock == 0}
+
+    def _display_auto_lock_set(self, params: dict[str, Any]) -> dict[str, Any]:
+        self.auto_lock = params["seconds"]
+        return self._display_auto_lock({}) | {"requested_auto_lock_seconds": params["seconds"]}
+
+    def _input_touch_sequence(self, params: dict[str, Any]) -> dict[str, Any]:
+        events = params["events"]
+        for event in events:
+            limit = 1 if params.get("normalized") else 10000
+            if event["phase"] not in ("down", "move", "up") or not all(0 <= event[k] <= limit for k in "xy"):
+                raise GuestRefusal("invalid_param", "events are not valid")
+        self.touches.append(params)
+        return {
+            "events": len(events),
+            "normalized": params.get("normalized", False),
+            "finger_down": events[-1]["phase"] != "up",
+            "duration_ms": sum(event["delay_ms"] for event in events),
+        }
 
     def _matches(self, params: dict[str, Any]) -> list[dict[str, Any]]:
         if "text" not in params and "identifier" not in params:

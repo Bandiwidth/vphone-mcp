@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import inspect
 import json
 import logging
 from collections.abc import Callable
@@ -18,6 +19,7 @@ from .appaudit.service import Audits
 from .control import Control
 from .errors import PhoneError
 from .lifecycle import Lifecycle
+from .support import note
 from .tools import Tools
 from .traffic.capture import Captures
 from .traffic.service import Traffic
@@ -30,8 +32,16 @@ Access to vphone and vphone-windows virtual iPhones. Start with machines_list, t
 Tools that change the phone, delete from it or read its secrets are off until the user allows them in this
 server's settings. A disabled error means exactly that. Tell the user; do not try to reach the goal another way.
 
-To use the screen: read it with screen_text, tap by name with ui_tap, then look again. Use ui_tap_point only for
-things without a name. Positions are always points, never the pixels of a screenshot.
+vphone on a Mac is beta, untested on a real Mac: tell the user so when you use one. Each tool's description says what
+it was tried on.
+
+To use an app: app_launch, then look at the screenshot and use screen_tap, screen_swipe, ui_type and ui_press. Each of
+them returns a new screenshot, and the next touch needs that one's screenshot_id. Positions there are pixels of the
+attached image. grid=true draws helping lines. screen_text with mode=ocr finds text with its position. For a web page
+use url_open. No action says that it worked: compare the screenshots.
+
+ui_tap taps by name, ui_tap_point and ui_swipe take points instead of pixels. Some phones refuse these three with
+no_positions. Then use the screenshot tools. screen_off or screen_locked: use screen_unlock, then look again.
 
 machine_start, machine_stop and machine_create work on whole machines. Long ones go on by themselves: follow them
 with task_status, and do not start them again. Create, stop or cancel only what the user asked for. A new machine
@@ -95,6 +105,14 @@ Role = Annotated[
 ]
 Match = Annotated[Literal["exact", "contains"], Field(description="How the text must fit")]
 Point = Annotated[float, Field(ge=0, le=10000, allow_inf_nan=False, description="In points, not pixels")]
+Pixel = Annotated[float, Field(ge=0, le=10000, allow_inf_nan=False, description="In pixels of the attached image")]
+ScreenshotId = Annotated[
+    str, Field(min_length=1, max_length=32, description="From the newest screenshot. Each one is good for one touch")
+]
+Look = Annotated[bool, Field(description="Attach a new screenshot afterwards. Only leave it out to save space")]
+Processors = Annotated[
+    int | None, Field(ge=2, le=8, description="2 to 8. Leave out for 8. Fewer can help when a phone fails to start")
+]
 Token = Annotated[
     str | None,
     Field(description="From the preview, only after the user agreed. Leave out to get the preview", max_length=100),
@@ -135,7 +153,20 @@ def build_server(tools: Tools, control: Control, lifecycle: Lifecycle, captures:
     server = FastMCP("vphone", instructions=INSTRUCTIONS, log_level="WARNING")
 
     def tool(title: str, annotations: ToolAnnotations = READ_ONLY) -> Callable[[Any], Any]:
-        return server.tool(title=title, annotations=annotations, structured_output=False)
+        def add(function: Any) -> Any:
+            text = f"{inspect.getdoc(function)}\n\n{note(function.__name__.removeprefix('vphone_'))}"
+            options = {"title": title, "annotations": annotations, "structured_output": False}
+            return server.tool(description=text, **options)(function)
+
+        return add
+
+    async def act(look: bool, function: Callable[..., Any], machine: str, *args: Any) -> list[Any]:
+        """Do something on the phone, and show its screen afterwards."""
+        result = await _run(function, machine, *args)
+        if not look:
+            return [_dump(result)]
+        meta, image, kind = await _run(control.look, machine)
+        return [_dump(result | {"screenshot": meta}), *([Image(data=image, format=kind)] if image else [])]
 
     @tool("Server status")
     async def vphone_server_status() -> str:
@@ -158,14 +189,15 @@ def build_server(tools: Tools, control: Control, lifecycle: Lifecycle, captures:
     async def vphone_screenshot(
         machine: Machine,
         full_resolution: Annotated[
-            bool, Field(description="Attach the full image even when the phone offers a small preview")
+            bool, Field(description="Attach it in full size, to read small things. Often not usable for touches")
         ] = False,
+        grid: Annotated[bool, Field(description="Draw lines every 100 pixels, with their numbers")] = False,
     ) -> list[Any]:
-        """Capture the screen. The full image (PNG, or JPEG from vphone-windows) is saved in the session folder.
+        """Capture the screen. The answer's screenshot_id is what screen_tap and screen_swipe need.
 
-        Images are not redacted.
+        The phone's own image (PNG, or JPEG from vphone-windows) is saved in the session folder. Not redacted.
         """
-        meta, image, kind = await _run(tools.screenshot, machine, full_resolution)
+        meta, image, kind = await _run(tools.screenshot, machine, full_resolution, grid)
         return [_dump(meta)] + ([Image(data=image, format=kind)] if image else [])
 
     @tool("Screen text")
@@ -173,14 +205,22 @@ def build_server(tools: Tools, control: Control, lifecycle: Lifecycle, captures:
         machine: Machine,
         mode: Annotated[
             Literal["tree", "ocr"],
-            Field(description="tree: accessibility elements. ocr: text recognized in the image"),
+            Field(description="tree: accessibility elements. ocr: text in a new screenshot, with pixel positions"),
         ] = "tree",
         max_elements: Annotated[int, Field(ge=1, le=2000, description="tree only")] = 300,
         visible_only: Annotated[bool, Field(description="tree only")] = True,
         clickable_only: Annotated[bool, Field(description="tree only")] = False,
     ) -> str:
-        """Read the screen as text, with positions. tree needs an unlocked phone with an app in front."""
+        """Read the screen as text. tree needs an unlocked phone with an app in front, and gives points.
+
+        ocr also works on the Home Screen. It gives pixels and a screenshot_id for screen_tap.
+        """
         return _dump(await _run(tools.screen_text, machine, mode, max_elements, visible_only, clickable_only))
+
+    @tool("Element at position")
+    async def vphone_screen_element(machine: Machine, screenshot_id: ScreenshotId, x: Pixel, y: Pixel) -> str:
+        """What the phone's accessibility names at a place in the newest screenshot. Needs an app in front."""
+        return _dump(await _run(tools.screen_element, machine, screenshot_id, x, y))
 
     @tool("List apps")
     async def vphone_apps_list(
@@ -517,9 +557,13 @@ def build_server(tools: Tools, control: Control, lifecycle: Lifecycle, captures:
     async def vphone_machine_start(
         machine: Machine,
         headless: Annotated[bool, Field(description="Without a window. Mac only")] = False,
+        processors: Processors = None,
     ) -> str:
-        """Start a phone. iOS answers only later: ask with machine_status. Off unless the user allows changes."""
-        return _dump(await _run(lifecycle.machine_start, machine, headless))
+        """Start a phone. iOS answers only later: ask with machine_status. Off unless the user allows changes.
+
+        On a Mac, processors is saved for the machine and also counts for later starts.
+        """
+        return _dump(await _run(lifecycle.machine_start, machine, headless, processors))
 
     @tool("Stop machine", CHANGES)
     async def vphone_machine_stop(machine: Machine) -> str:
@@ -532,12 +576,13 @@ def build_server(tools: Tools, control: Control, lifecycle: Lifecycle, captures:
         device: Annotated[str | None, Field(description="Such as iPhone17,3. Leave out for the usual one")] = None,
         ios_version: Annotated[str | None, Field(description="Mac only, such as 26.1")] = None,
         ios_build: Annotated[str | None, Field(description="Mac only, instead of ios_version")] = None,
+        processors: Processors = None,
     ) -> str:
         """Make a new phone in the background. It downloads many GB and can take an hour or more.
 
         It cannot add a name to the allowed machines. Off unless the user allows changes.
         """
-        return _dump(await _run(lifecycle.machine_create, machine, device, ios_version, ios_build))
+        return _dump(await _run(lifecycle.machine_create, machine, device, ios_version, ios_build, processors))
 
     @tool("Cancel creation", CHANGES)
     async def vphone_creation_cancel(machine: Machine) -> str:
@@ -573,6 +618,53 @@ def build_server(tools: Tools, control: Control, lifecycle: Lifecycle, captures:
 
     # MARK: Tools that change the phone
 
+    @tool("Tap in screenshot", CHANGES)
+    async def vphone_screen_tap(
+        machine: Machine,
+        screenshot_id: ScreenshotId,
+        x: Pixel,
+        y: Pixel,
+        gesture: Literal["tap", "double_tap", "long_press"] = "tap",
+        seconds: Annotated[float, Field(ge=0.6, le=10, allow_inf_nan=False, description="long_press only")] = 1,
+        look: Look = True,
+    ) -> list[Any]:
+        """Tap a place in the newest screenshot, and get a new screenshot. Works for anything that can be seen.
+
+        Refused when the screen is dark, locked or turned since then. Off unless the user allows changes.
+        """
+        return await act(look, control.screen_tap, machine, screenshot_id, x, y, gesture, seconds)
+
+    @tool("Swipe in screenshot", CHANGES)
+    async def vphone_screen_swipe(
+        machine: Machine,
+        screenshot_id: ScreenshotId,
+        from_x: Pixel,
+        from_y: Pixel,
+        to_x: Pixel,
+        to_y: Pixel,
+        seconds: Annotated[
+            float, Field(ge=0.1, le=10, allow_inf_nan=False, description="Slower scrolls less far")
+        ] = 0.4,
+        look: Look = True,
+    ) -> list[Any]:
+        """Swipe between two places in the newest screenshot, and get a new one. To scroll down, swipe up.
+
+        Off unless the user allows changes.
+        """
+        places = (from_x, from_y, to_x, to_y)
+        return await act(look, control.screen_swipe, machine, screenshot_id, *places, seconds)
+
+    @tool("Set auto-lock", CHANGES)
+    async def vphone_screen_auto_lock(
+        machine: Machine,
+        seconds: Annotated[int, Field(ge=0, le=3600, description="0 keeps the screen on. iOS uses 30 to 300")],
+    ) -> str:
+        """Set after how long the phone turns its screen off. The answer has the value before, to put it back.
+
+        Not every phone accepts it: took_effect says so. Off unless the user allows changes.
+        """
+        return _dump(await _run(control.screen_auto_lock, machine, seconds))
+
     @tool("Tap element", CHANGES)
     async def vphone_ui_tap(
         machine: Machine,
@@ -583,12 +675,13 @@ def build_server(tools: Tools, control: Control, lifecycle: Lifecycle, captures:
         index: Annotated[
             int | None, Field(ge=0, le=1000, description="Which one, when an earlier call found several")
         ] = None,
-    ) -> str:
-        """Tap something on the screen by its name. This is the first choice, and it also focuses a text field.
+        look: Look = True,
+    ) -> list[Any]:
+        """Tap something on the screen by its name. On a phone that gives no positions, use screen_tap.
 
         When several things fit, nothing is tapped and they are listed. Off unless the user allows changes.
         """
-        return _dump(await _run(control.ui_tap, machine, text, identifier, role, match, index))
+        return await act(look, control.ui_tap, machine, text, identifier, role, match, index)
 
     @tool("Tap position", CHANGES)
     async def vphone_ui_tap_point(
@@ -597,9 +690,13 @@ def build_server(tools: Tools, control: Control, lifecycle: Lifecycle, captures:
         y: Point,
         gesture: Literal["tap", "double_tap", "long_press"] = "tap",
         seconds: Annotated[float, Field(gt=0, le=10, allow_inf_nan=False, description="long_press only")] = 1,
-    ) -> str:
-        """Touch a position in points. Only for things ui_tap cannot name. Off unless the user allows changes."""
-        return _dump(await _run(control.ui_tap_point, machine, x, y, gesture, seconds))
+        look: Look = True,
+    ) -> list[Any]:
+        """Touch a position in points, as screen_text gives them with mode=tree. For pixels use screen_tap.
+
+        Off unless the user allows changes.
+        """
+        return await act(look, control.ui_tap_point, machine, x, y, gesture, seconds)
 
     @tool("Swipe", CHANGES)
     async def vphone_ui_swipe(
@@ -609,9 +706,10 @@ def build_server(tools: Tools, control: Control, lifecycle: Lifecycle, captures:
         to_x: Point,
         to_y: Point,
         seconds: Annotated[float, Field(gt=0, le=10, allow_inf_nan=False)] = 0.3,
-    ) -> str:
-        """Swipe between two positions in points. To scroll down, swipe up. Off unless the user allows changes."""
-        return _dump(await _run(control.ui_swipe, machine, from_x, from_y, to_x, to_y, seconds))
+        look: Look = True,
+    ) -> list[Any]:
+        """Swipe between two positions in points. For pixels use screen_swipe. Off unless the user allows changes."""
+        return await act(look, control.ui_swipe, machine, from_x, from_y, to_x, to_y, seconds)
 
     @tool("Type text", CHANGES)
     async def vphone_ui_type(
@@ -621,23 +719,28 @@ def build_server(tools: Tools, control: Control, lifecycle: Lifecycle, captures:
             Literal["auto", "keys", "paste"],
             Field(description="keys: plain ASCII, one by one. paste: any text; may replace the phone's clipboard"),
         ] = "auto",
-    ) -> str:
-        """Type into the focused field. Focus it with ui_tap first. Off unless the user allows changes."""
-        return _dump(await _run(control.ui_type, machine, text, method))
+        look: Look = True,
+    ) -> list[Any]:
+        """Type into the focused field. Tap it first, and see that the keyboard is there.
+
+        The phone never says whether a field took the text. Off unless the user allows changes.
+        """
+        return await act(look, control.ui_type, machine, text, method)
 
     @tool("Press button or key", CHANGES)
     async def vphone_ui_press(
         machine: Machine,
         button: Literal["home", "power", "volume-up", "volume-down", "mute", "wake"] | None = None,
         key: Annotated[str | None, Field(description="Such as return, tab, escape or cmd+a", max_length=64)] = None,
-    ) -> str:
+        look: Look = True,
+    ) -> list[Any]:
         """Press one hardware button or one keyboard key. Off unless the user allows changes."""
-        return _dump(await _run(control.ui_press, machine, button, key))
+        return await act(look, control.ui_press, machine, button, key)
 
     @tool("Unlock screen", CHANGES)
-    async def vphone_screen_unlock(machine: Machine) -> str:
+    async def vphone_screen_unlock(machine: Machine, look: Look = True) -> list[Any]:
         """Wake and unlock a phone that has no passcode. Off unless the user allows changes."""
-        return _dump(await _run(control.screen_unlock, machine))
+        return await act(look, control.screen_unlock, machine)
 
     @tool("Install app", CHANGES)
     async def vphone_app_install(
@@ -649,23 +752,26 @@ def build_server(tools: Tools, control: Control, lifecycle: Lifecycle, captures:
         return _dump(await _run(control.app_install, machine, file, replace))
 
     @tool("Open app", CHANGES)
-    async def vphone_app_launch(machine: Machine, bundle_id: BundleId) -> str:
+    async def vphone_app_launch(machine: Machine, bundle_id: BundleId, look: Look = True) -> list[Any]:
         """Open an app. Off unless the user allows changes."""
-        return _dump(await _run(control.app_launch, machine, bundle_id))
+        return await act(look, control.app_launch, machine, bundle_id)
 
     @tool("Close app", CHANGES)
-    async def vphone_app_terminate(machine: Machine, bundle_id: BundleId) -> str:
+    async def vphone_app_terminate(machine: Machine, bundle_id: BundleId, look: Look = True) -> list[Any]:
         """Close a running app. Unsaved work in it is lost. Off unless the user allows changes."""
-        return _dump(await _run(control.app_terminate, machine, bundle_id))
+        return await act(look, control.app_terminate, machine, bundle_id)
 
     @tool("Open URL", CHANGES)
     async def vphone_url_open(
         machine: Machine,
         url: Annotated[str, Field(min_length=1, max_length=4096)],
-        bundle_id: Annotated[str | None, Field(description="Open it in this app", max_length=255)] = None,
-    ) -> str:
-        """Open a web address or an app's own URL on the phone. Off unless the user allows changes."""
-        return _dump(await _run(control.url_open, machine, url, bundle_id))
+        bundle_id: Annotated[
+            str | None, Field(description="Open it in this app. Safari is com.apple.mobilesafari", max_length=255)
+        ] = None,
+        look: Look = True,
+    ) -> list[Any]:
+        """Open a web address in Safari, or an app's own URL. Off unless the user allows changes."""
+        return await act(look, control.url_open, machine, url, bundle_id)
 
     @tool("Upload file", CHANGES)
     async def vphone_file_upload(machine: Machine, file: InboxFile, path: WritablePath) -> str:

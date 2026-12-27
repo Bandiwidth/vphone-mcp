@@ -11,6 +11,7 @@ from typing import Any, TypeVar
 from .driver import PATIENCE, Capture, PhoneDriver
 from .errors import PhoneError, not_supported
 from .permissions import ACTION_METHODS, CHANGE, DESTROY, FORCED_CHANGES, Permissions
+from .picture import Picture
 
 T = TypeVar("T")
 
@@ -21,6 +22,8 @@ READ_ONLY_METHODS = frozenset(
         "apps.list",
         "device.info",
         "device.screen",
+        "display.auto_lock",
+        "display.orientation",
         "files.find",
         "files.list",
         "files.read",
@@ -28,6 +31,7 @@ READ_ONLY_METHODS = frozenset(
         "logs.syslog",
         "methods.list",
         "security.ca_list",
+        "ui.element_at",
         "ui.ocr",
         "ui.tree",
         "ui.wait",
@@ -42,6 +46,16 @@ _METHODS_TTL = 300.0
 _UNCERTAIN = frozenset(
     {"connection_dropped", "timeout", "not_connected", "bad_reply", "reply_too_large", "phone_timeout"}
 )
+
+
+def outcome_unknown(message: str, cause: str) -> PhoneError:
+    return PhoneError(
+        "outcome_unknown",
+        f"{message} The action may or may not have happened, so it was not repeated.",
+        hint="Look at the phone first, for example with a screenshot, before you decide to do it again. "
+        "A slow phone may still be working on it.",
+        details={"cause": cause},
+    )
 
 
 class Phone:
@@ -60,9 +74,32 @@ class Phone:
         self._lock = threading.Lock()
         self._methods: dict[str, dict[str, Any]] | None = None
         self._methods_at = 0.0
+        self._picture: Picture | None = None
+        self._changes = 0
 
-    def ping(self) -> None:
-        self._retry(self.driver.ping)
+    def ping(self) -> PhoneError | None:
+        return self._retry(self.driver.ping)
+
+    # MARK: The newest picture of the screen
+
+    @property
+    def changes(self) -> int:
+        """How many changes were sent so far. A picture taken before the last one shows an old screen."""
+        return self._changes
+
+    def remember(self, picture: Picture | None, changes: int) -> bool:
+        """Keep the newest picture, unless a change was sent since `changes` was read."""
+        with self._lock:
+            self._picture = picture if changes == self._changes else None
+            return self._picture is not None
+
+    def picture(self, picture_id: str, *, use: bool = False) -> Picture | None:
+        """The newest picture if it has this ID. With `use` it is given out once, so no touch is sent twice by it."""
+        with self._lock:
+            found = self._picture if self._picture and self._picture.id == picture_id else None
+            if found and use:
+                self._picture = None
+            return found
 
     def screenshot(self, destination: Path) -> Capture:
         return self._retry(lambda: self.driver.screenshot(destination))
@@ -129,21 +166,17 @@ class Phone:
         self._permissions.require(CHANGE)
         return self._once(lambda: self.driver.network(mode))
 
-    @staticmethod
-    def _once(action: Callable[[], T]) -> T:
+    def _once(self, action: Callable[[], T]) -> T:
+        with self._lock:
+            self._changes += 1
+            self._picture = None
         try:
             return action()
         except PhoneError as error:
             if error.code not in _UNCERTAIN:
                 raise
-            raise PhoneError(
-                "outcome_unknown",
-                f"{error.message if error.code == 'timeout' else 'The phone did not confirm the action.'} "
-                "The action may or may not have happened, so it was not repeated.",
-                hint="Look at the phone first, for example with a screenshot, before you decide to do it again. "
-                "A slow phone may still be working on it.",
-                details={"cause": error.code},
-            ) from None
+            message = error.message if error.code == "timeout" else "The phone did not confirm the action."
+            raise outcome_unknown(message, error.code) from None
 
     def _require(self, method: str, params: dict[str, Any], *, action: bool = False) -> None:
         try:

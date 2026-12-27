@@ -14,7 +14,9 @@ import pytest
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
+from vphone_mcp import support
 from vphone_mcp.machines import Config
+from vphone_mcp.server import INSTRUCTIONS
 
 READ_TOOLS = {
     "vphone_app_audit",
@@ -35,6 +37,7 @@ READ_TOOLS = {
     "vphone_machine_status",
     "vphone_machines_list",
     "vphone_method_search",
+    "vphone_screen_element",
     "vphone_screen_text",
     "vphone_screenshot",
     "vphone_server_status",
@@ -66,6 +69,9 @@ CHANGE_TOOLS = {
     "vphone_machine_create",
     "vphone_machine_start",
     "vphone_machine_stop",
+    "vphone_screen_auto_lock",
+    "vphone_screen_swipe",
+    "vphone_screen_tap",
     "vphone_screen_unlock",
     "vphone_snapshot_create",
     "vphone_ui_press",
@@ -106,6 +112,10 @@ def test_demo_server(tmp_path: Path):
         always_on = READ_TOOLS | NOTES_TOOLS
         assert all(("Off unless" in t.description) == (t.name not in always_on) for t in listed)
         assert "corellium" not in "".join(t.model_dump_json() for t in listed).casefold()
+        names = {t.name.removeprefix("vphone_") for t in listed}
+        assert support.TRIED_ON_WINDOWS | set(support.KNOWN_GAPS) | support.MAC_ONLY | support.NO_PHONE <= names
+        assert all(t.description.endswith(support.note(t.name.removeprefix("vphone_"))) for t in listed)
+        assert all("beta" in t.description for t in listed) and support.MAC in INSTRUCTIONS
 
         async def call(name: str, **arguments):
             result = await session.call_tool(name, arguments)
@@ -144,6 +154,8 @@ REQUIRED = {
     "from_y": 1,
     "name": "clean",
     "path": "/var/tmp/a",
+    "screenshot_id": "0123abcd",
+    "seconds": 60,
     "source": "/var/tmp/a",
     "text": "a",
     "to_x": 2,
@@ -236,7 +248,23 @@ def test_an_app_can_be_installed_driven_and_removed(tmp_path: Path):
             assert (await call("app_install", file="hello.ipa"))["bundle_id"] == "com.example.hello"
             await call("app_launch", bundle_id="com.example.hello")
             assert (await call("app_foreground"))["bundle_id"] == "com.example.hello"
-            assert (await call("ui_tap", text="New note"))["tapped"]
+            tapped = await call("ui_tap", text="New note")
+            assert tapped["tapped"]
+            # Every action shows the screen afterwards, and the next touch uses that picture.
+            newest = tapped["screenshot"]["screenshot_id"]
+            assert (await call("screen_tap", screenshot_id=newest, x=100, y=200))["sent"]
+            again = await session.call_tool(
+                "vphone_screen_tap", {"machine": machine, "screenshot_id": newest, "x": 100, "y": 200}
+            )
+            assert again.isError and "stale_screenshot" in again.content[0].text
+            shown = await session.call_tool("vphone_screenshot", {"machine": machine, "grid": True})
+            meta = json.loads(shown.content[0].text)
+            result = await session.call_tool(
+                "vphone_screen_swipe",
+                {"machine": machine, "screenshot_id": meta["screenshot_id"]}
+                | {"from_x": 300, "from_y": 1000, "to_x": 300, "to_y": 300},
+            )
+            assert not result.isError and [c.type for c in result.content] == ["text", "image"]
             await call("app_terminate", bundle_id="com.example.hello")
             preview = await call("app_uninstall", bundle_id="com.example.hello")
             assert preview["done"] is False

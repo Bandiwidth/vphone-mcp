@@ -23,12 +23,11 @@ MethodUse = Mapping[str, tuple[tuple[str, ...], tuple[str, ...]]]
 
 @dataclass(frozen=True)
 class Capture:
-    """A screenshot the driver has saved. `preview` is a small image for the model, when there is one."""
+    """A screenshot the driver has saved, turned so that it is upright."""
 
     path: Path
     width: int | None
     height: int | None
-    preview: bytes | None = None
     details: dict[str, Any] | None = None
 
 
@@ -36,6 +35,8 @@ class PhoneDriver(Protocol):
     """Drivers raise `PhoneError` only. They do not retry: `Phone` does that for every driver."""
 
     kind: str
+    # How far this way to reach a phone was tried, in words for the user.
+    support: str
     # The vphoned version whose published method list this driver was written against.
     pinned_version: str
     # File ending of the images `screenshot` saves.
@@ -45,8 +46,8 @@ class PhoneDriver(Protocol):
     # Tools that this way to reach a phone cannot offer, whatever the phone's own methods are.
     lacks: tuple[str, ...]
 
-    def ping(self) -> None:
-        """Return when the phone's agent answers."""
+    def ping(self) -> PhoneError | None:
+        """Return when the phone's agent answers, with the problem if it says that something in it is not well."""
 
     def rpc(self, method: str, params: dict[str, Any], *, timeout: float) -> dict[str, Any]:
         """Call one vphoned method and return its result."""

@@ -7,6 +7,7 @@ drops the reply of a client that closes its write side early, and keeps the conn
 from __future__ import annotations
 
 import base64
+import functools
 import json
 import socket
 import struct
@@ -23,6 +24,7 @@ FAKE_ECID = 0xDE30001
 _COLORS = [(52, 120, 246), (52, 199, 89), (255, 149, 0), (255, 59, 48), (175, 82, 222), (90, 200, 250)]
 
 
+@functools.lru_cache
 def make_jpeg(columns: int, rows: int) -> bytes:
     """A valid JPEG of single-color 8x8 blocks, since the standard library has no encoder.
 
@@ -78,7 +80,8 @@ def make_jpeg(columns: int, rows: int) -> bytes:
 
 
 class FakeHttpGuest(FakeGuest):
-    """Faults are those of `FakeGuest` where they make sense over HTTP, plus `slow` and `health_busy`."""
+    """Faults are those of `FakeGuest` where they make sense over HTTP, plus `slow`, `health_busy` and
+    `health_timed_out`."""
 
     version = PINNED_WINDOWS_VPHONED_VERSION
     udid = f"0000FE01-{FAKE_ECID:016X}"
@@ -140,8 +143,10 @@ class FakeHttpGuest(FakeGuest):
         elif fault == "garbage":
             connection.sendall(self._http(200, "application/json", b"this is not json"))
         elif fault == "health_busy":
-            error = {"code": "health_check_busy", "message": "A health check is still running"}
-            connection.sendall(self._http(503, "application/json", json.dumps({"error": error}).encode()))
+            self._send_unwell(connection, "health_check_busy", "A health check is still running")
+        elif fault == "health_timed_out":
+            text = "Health dependencies did not respond before the deadline"
+            self._send_unwell(connection, "health_check_timed_out", text)
         elif fault == "slow":
             stop = threading.Event()
             for byte in reply:
@@ -152,6 +157,10 @@ class FakeHttpGuest(FakeGuest):
         # The bridge stays open until the client closes.
         connection.settimeout(30)
         connection.recv(1)
+
+    def _send_unwell(self, connection: socket.socket, code: str, message: str) -> None:
+        body = json.dumps({"error": {"code": code, "message": message}}).encode()
+        connection.sendall(self._http(503, "application/json", body))
 
     @staticmethod
     def _read(connection: socket.socket, mark: bytes) -> bytes:
@@ -220,15 +229,17 @@ class FakeHttpGuest(FakeGuest):
         return note({"t": "refused"}), *error(400, f"No route for {verb} {url.path}")
 
     def _screen_screenshot(self, _: dict[str, Any]) -> dict[str, Any]:
-        image = make_jpeg(148, 320)
+        sideways = self.turned in (90, 270)
+        blocks, points = ((320, 148), (852, 393)) if sideways else ((148, 320), (393, 852))
+        image = make_jpeg(*blocks)
         return {
             "data": base64.b64encode(image).decode(),
             "bytes": len(image),
             "mime_type": "image/jpeg",
-            "width": 148 * 8,
-            "height": 320 * 8,
+            "width": blocks[0] * 8,
+            "height": blocks[1] * 8,
             "coordinate_scale": 3,
-            "point_width": 393,
-            "point_height": 852,
-            "region": {"x": 0, "y": 0, "width": 393, "height": 852},
+            "point_width": points[0],
+            "point_height": points[1],
+            "region": {"x": 0, "y": 0, "width": points[0], "height": points[1]},
         }

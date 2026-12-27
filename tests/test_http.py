@@ -19,6 +19,7 @@ from vphone_mcp.http_driver import VphonedHttpDriver, connect_loopback, require_
 from vphone_mcp.machines import Config, Machines
 from vphone_mcp.permissions import Permissions
 from vphone_mcp.phone import Phone
+from vphone_mcp.support import WINDOWS
 
 PORT = 4456
 
@@ -136,9 +137,10 @@ def test_windows_settings(folder: Path, tmp_path: Path):
     config = Config.from_env({"VPHONE_MCP_WINDOWS_PHONES": value})
     machines = Machines(tmp_path / "none", config.allowed, config.windows, windows_running=tmp_path / "running")
     assert machines.phone("mine").driver.kind == "vphone-windows"
+    row = {"runs_on": "vphone-windows", "support": WINDOWS}
     assert machines.listing()["machines"] == [
-        {"name": "mine", "runs_on": "vphone-windows", "state": "not_running", "vphone_version": None},
-        {"name": "gone", "runs_on": "vphone-windows", "state": "machine_not_found"},
+        {"name": "mine", **row, "state": "not_running", "vphone_version": None},
+        {"name": "gone", **row, "state": "machine_not_found"},
     ]
     fails("machine_not_found", machines.phone, "gone")
     fails("machine_not_allowed", machines.phone, "other")
@@ -401,7 +403,7 @@ def test_busy_phone_says_so(make_phone, guest: FakeHttpGuest):
     phone = make_phone()
     phone.ping()
     guest.faults.append("health_busy")
-    assert "still running" in fails("phone_health_check_busy", phone.ping).message
+    assert "still running" in phone.ping().message
 
 
 # MARK: Size limits

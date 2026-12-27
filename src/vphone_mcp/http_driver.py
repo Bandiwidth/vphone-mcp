@@ -24,6 +24,7 @@ from urllib.parse import quote
 from . import PINNED_WINDOWS_VPHONED_VERSION
 from .driver import PATIENCE, Capture, MethodUse, dropped, guest_refusal, not_connected, reply_too_large, timed_out
 from .errors import PhoneError
+from .support import WINDOWS
 
 LOOPBACK = "127.0.0.1"
 GUEST_PORT = 1339
@@ -37,6 +38,9 @@ _ROUTES = frozenset(
 )
 _ECID = re.compile(r"(?:0[xX])?([0-9a-fA-F]{1,16})")
 _UDID = re.compile(r"[0-9a-fA-F]{8}-([0-9a-fA-F]{1,16})")
+
+# vphoned itself answers these, so the phone is reachable: only a part of it was slow to say how it is.
+_UNWELL = frozenset({"phone_health_check_timed_out", "phone_health_check_busy"})
 
 Connect = Callable[[str, int, float], socket.socket]
 Identify = Callable[[socket.socket], Hashable]
@@ -86,6 +90,7 @@ def read_ecid(folder: Path) -> int:
 
 class VphonedHttpDriver:
     kind = "vphone-windows"
+    support = WINDOWS
     pinned_version = PINNED_WINDOWS_VPHONED_VERSION
     image_suffix = ".jpg"
     tool_methods: dict[str, MethodUse] = {
@@ -122,9 +127,15 @@ class VphonedHttpDriver:
 
     # MARK: Driver interface
 
-    def ping(self) -> None:
+    def ping(self) -> PhoneError | None:
         with self._ready(PATIENCE) as (connection, deadline):
-            self._json(connection, "GET", "/v1/health", None, deadline)
+            try:
+                self._json(connection, "GET", "/v1/health", None, deadline)
+            except PhoneError as error:
+                if error.code in _UNWELL:
+                    return error
+                raise
+        return None
 
     def rpc(self, method: str, params: dict[str, Any], *, timeout: float) -> dict[str, Any]:
         body = _rpc_body(method, params)
@@ -142,7 +153,7 @@ class VphonedHttpDriver:
         with _saving():
             destination.write_bytes(image)
         details = {k: result[k] for k in ("coordinate_scale", "point_width", "point_height") if k in result}
-        return Capture(destination, result.get("width"), result.get("height"), details=details | {"lossless": False})
+        return Capture(destination, result.get("width"), result.get("height"), details | {"lossless": False})
 
     def pull(self, guest_path: str, destination: Path) -> int:
         target = f"/v1/files/content?path={quote(guest_path, safe='')}"

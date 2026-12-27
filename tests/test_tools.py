@@ -25,7 +25,9 @@ def test_machine_status(tools: Tools, library: Path, platform: str):
         "missing_compared_with_pinned": [],
         "new_compared_with_pinned": [],
     }
-    assert status["unsupported_tools"] == []
+    assert status["unsupported_tools"] == ([] if platform == "mac" else ["capture_start", "capture_stop"])
+    assert ("beta, untested on a real Mac" in status["support"]) == (platform == "mac")
+    assert "health" not in status
     assert status["device"]["ios_version"] == "27.0.1"
     assert "udid" not in status["device"]
 
@@ -33,14 +35,25 @@ def test_machine_status(tools: Tools, library: Path, platform: str):
 @on_windows
 def test_windows_screenshot_is_named_when_unsupported(tools: Tools, guest: FakeGuest):
     del guest.catalog["ui.ocr"], guest.catalog["screen.screenshot"]
-    assert tools.machine_status("alpha")["unsupported_tools"] == ["screen_text (ocr)", "screenshot"]
+    assert tools.machine_status("alpha")["unsupported_tools"] == [
+        "capture_start",
+        "capture_stop",
+        "screen_text (ocr)",
+        "screenshot",
+    ]
 
 
 @on_mac
 def test_machine_status_names_unsupported_tools(tools: Tools, guest: FakeGuest):
     del guest.catalog["ui.ocr"], guest.catalog["device.info"]
     status = tools.machine_status("alpha")
-    assert status["unsupported_tools"] == ["machine_status", "screen_text (ocr)"]
+    assert status["unsupported_tools"] == [
+        "machine_status",
+        "screen_swipe",
+        "screen_tap",
+        "screen_text (ocr)",
+        "screenshot (for touches)",
+    ]
     assert status["device"]["problem"]["code"] == "not_supported"
     assert status["methods"]["missing_compared_with_pinned"] == ["device.info", "ui.ocr"]
 
@@ -71,24 +84,25 @@ def test_machine_status_of_the_wrong_phone(tools: Tools, guest: FakeGuest):
 def test_windows_screenshot(tools: Tools):
     meta, image, kind = tools.screenshot("alpha", False)
     path = Path(meta["artifact"]["path"])
-    assert (kind, meta["attached"], path.suffix, meta["lossless"]) == ("jpeg", "full", ".jpg", False)
-    assert image == path.read_bytes()
+    assert (kind, meta["attached"], path.suffix) == ("jpeg", "changed copy", ".jpg")
+    assert meta["original"]["lossless"] is False and image != path.read_bytes()
 
 
 @on_mac
 def test_screenshot(tools: Tools):
     meta, preview, kind = tools.screenshot("alpha", False)
     saved = Path(meta["artifact"]["path"]).read_bytes()
-    assert (meta["width"], meta["height"], meta["attached"], kind) == (1179, 2556, "preview", "png")
+    assert (meta["original"]["width"], meta["original"]["height"]) == (1179, 2556)
+    assert (meta["width"], meta["height"], meta["attached"], kind) == (692, 1500, "changed copy", "jpeg")
     assert preview and preview != saved
     meta, full, _ = tools.screenshot("alpha", True)
-    assert meta["attached"] == "full"
+    assert meta["attached"] == "original" and "screenshot_id" not in meta
     assert full == Path(meta["artifact"]["path"]).read_bytes()
 
 
 @on_mac
 def test_screenshot_that_was_not_saved(tools: Tools, guest: FakeGuest):
-    guest.faults.append(b'{"ok": true, "result": {}}\n')
+    guest.method_faults["screenshot"] = b'{"ok": true, "result": {}}\n'
     with pytest.raises(PhoneError, match="did not save"):
         tools.screenshot("alpha", False)
 

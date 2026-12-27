@@ -23,8 +23,10 @@ from .guest_path import UPLOAD_FOLDER, check_writable_path
 from .inbox import Inbox, check_bundle_id, inspect_app
 from .machines import Machines
 from .permissions import CHANGE, CLIPBOARD, DESTROY, KEYCHAIN_LIST, KEYCHAIN_VALUE
-from .phone import Phone
+from .phone import Phone, outcome_unknown
+from .picture import Picture
 from .redact import redact
+from .screen import Screens, clear_errors
 from .session import Session
 from .tools import clean_element, fit, page_rows, pick, selector
 
@@ -45,6 +47,9 @@ _LOGGED_KEYS = frozenset(
 _REAL_FAILURES = frozenset({"phone_unavailable", "phone_permission", "phone_busy"})
 # The probe asks the phone not to wait. A refusal after this many seconds can mean that it was too slow to look.
 _PROMPT = 5.0
+# With these, vphoned refused the touches before the first one. Any other refusal can come after the finger was down.
+_NOT_TOUCHED = frozenset({"phone_invalid_param", "phone_invalid_request", "phone_bad_request"})
+_SENT = "The touch was sent. That does not mean that it did anything: compare the new screenshot."
 
 
 class Control:
@@ -60,6 +65,7 @@ class Control:
         self.machines = machines
         self.session = session
         self.inbox = inbox
+        self.screens = Screens(session)
         self.audit = audit or AuditLog(session.root / "audit.jsonl", session.id)
         self._confirmations = confirmations or Confirmations()
 
@@ -74,12 +80,100 @@ class Control:
         self.machines.permissions.require(permission)
         return self.machines.phone(machine)
 
+    # MARK: Touches by screenshot
+
+    def look(self, machine: str) -> tuple[dict[str, Any], bytes | None, str | None]:
+        """The new screenshot after an action."""
+        meta, shown = self.screens.after(self.machines.phone(machine))
+        meta.pop("machine", None)
+        return meta, shown.data if shown else None, shown.kind if shown else None
+
+    def screen_tap(
+        self, machine: str, screenshot_id: str, x: float, y: float, gesture: str, seconds: float
+    ) -> dict[str, Any]:
+        phone = self._phone(machine, CHANGE)
+        picture = self.screens.find(phone, screenshot_id, (x, y))
+        waits = {
+            "tap": [("down", 100), ("up", 0)],
+            "double_tap": [("down", 60), ("up", 120), ("down", 60), ("up", 0)],
+            "long_press": [("down", round(seconds * 1000)), ("up", 0)],
+        }[gesture]
+        across, down = picture.panel(x, y)
+        events = [{"phase": phase, "x": across, "y": down, "delay_ms": wait} for phase, wait in waits]
+        self._touch("screen_tap", phone, picture, screenshot_id, events, gesture=gesture)
+        return {"machine": machine, "gesture": gesture, "x": x, "y": y, "sent": True, "note": _SENT}
+
+    def screen_swipe(
+        self,
+        machine: str,
+        screenshot_id: str,
+        from_x: float,
+        from_y: float,
+        to_x: float,
+        to_y: float,
+        seconds: float,
+    ) -> dict[str, Any]:
+        phone = self._phone(machine, CHANGE)
+        picture = self.screens.find(phone, screenshot_id, (from_x, from_y), (to_x, to_y))
+        # About 60 moves a second, as a real finger gives.
+        steps = max(4, min(600, round(seconds * 60)))
+        wait = max(1, round(seconds * 1000 / steps))
+        events = []
+        for i in range(steps + 1):
+            share = i / steps
+            across, down = picture.panel(from_x + (to_x - from_x) * share, from_y + (to_y - from_y) * share)
+            events.append({"phase": "move" if i else "down", "x": across, "y": down, "delay_ms": wait})
+        events.append(events[-1] | {"phase": "up", "delay_ms": 0})
+        self._touch("screen_swipe", phone, picture, screenshot_id, events)
+        return {"machine": machine, "from": [from_x, from_y], "to": [to_x, to_y], "sent": True, "note": _SENT}
+
+    def _touch(
+        self, tool: str, phone: Phone, picture: Picture, picture_id: str, events: list[dict[str, Any]], **note: Any
+    ) -> None:
+        phone.check_action("input.touch_sequence", {"events": events, "normalized": True})
+        self.screens.require_same(phone, picture)
+        if phone.picture(picture_id, use=True) is None:
+            raise PhoneError(
+                "stale_screenshot",
+                "Something else was done on the phone meanwhile. Nothing was touched.",
+                hint="Take a new screenshot.",
+            )
+        seconds = sum(event["delay_ms"] for event in events) / 1000
+        with self.audit.action(tool, "change", phone.name, **note):
+            try:
+                phone.act("input.touch_sequence", {"events": events, "normalized": True}, timeout=seconds + PATIENCE)
+            except PhoneError as error:
+                if error.code.startswith("phone_") and error.code not in _NOT_TOUCHED:
+                    raise outcome_unknown(f"The phone said: {error.message}", error.code) from None
+                raise
+
+    def screen_auto_lock(self, machine: str, seconds: int) -> dict[str, Any]:
+        phone = self._phone(machine, CHANGE)
+        before = phone.call("display.auto_lock").get("auto_lock_seconds")
+        with self.audit.action("screen_auto_lock", "change", machine, seconds=seconds):
+            phone.act("display.auto_lock.set", {"seconds": seconds})
+        try:
+            now = phone.call("display.auto_lock").get("auto_lock_seconds")
+        except PhoneError:
+            now = None
+        reply = {"machine": machine, "asked_for": seconds, "before": before, "now": now, "took_effect": now == seconds}
+        if now != seconds:
+            reply["note"] = "The phone does not confirm the new value. The user can set it in the phone's window."
+        return reply
+
     # MARK: Screen
 
     def ui_tap(
         self, machine: str, text: str | None, identifier: str | None, role: str, match: str, index: int | None
     ) -> dict[str, Any]:
         phone = self._phone(machine, CHANGE)
+        with clear_errors(phone):
+            return self._tap_by_name(phone, text, identifier, role, match, index)
+
+    def _tap_by_name(
+        self, phone: Phone, text: str | None, identifier: str | None, role: str, match: str, index: int | None
+    ) -> dict[str, Any]:
+        machine = phone.name
         chosen = selector(text, identifier, role, match)
         element = self._probe(phone, chosen, index or 0)
         if element is None:
@@ -154,10 +248,11 @@ class Control:
 
     def ui_tap_point(self, machine: str, x: float, y: float, gesture: str, seconds: float) -> dict[str, Any]:
         phone = self._phone(machine, CHANGE)
-        self._require_on_screen(phone, (x, y))
+        with clear_errors(phone):
+            self._require_on_screen(phone, (x, y))
         method = {"tap": "input.tap", "double_tap": "input.double_tap", "long_press": "input.long_press"}[gesture]
         params = {"x": x, "y": y} | ({"seconds": seconds} if gesture == "long_press" else {})
-        with self.audit.action("ui_tap_point", "change", machine, gesture=gesture):
+        with clear_errors(phone), self.audit.action("ui_tap_point", "change", machine, gesture=gesture):
             phone.act(method, params, timeout=seconds + PATIENCE)
         return {"machine": machine, "gesture": gesture, "x": x, "y": y, "unit": "points"}
 
@@ -166,8 +261,9 @@ class Control:
     ) -> dict[str, Any]:
         phone = self._phone(machine, CHANGE)
         start, end = [from_x, from_y], [to_x, to_y]
-        self._require_on_screen(phone, (from_x, from_y), (to_x, to_y))
-        with self.audit.action("ui_swipe", "change", machine):
+        with clear_errors(phone):
+            self._require_on_screen(phone, (from_x, from_y), (to_x, to_y))
+        with clear_errors(phone), self.audit.action("ui_swipe", "change", machine):
             phone.act("input.swipe", {"from": start, "to": end, "seconds": seconds}, timeout=seconds + PATIENCE)
         return {"machine": machine, "from": start, "to": end, "unit": "points"}
 
@@ -191,7 +287,13 @@ class Control:
                 phone.act("input.type", {"text": text}, timeout=len(text) * 0.2 + PATIENCE)
             else:
                 phone.act("input.paste", {"text": text})
-        return {"machine": machine, "method": method, "characters": len(text)}
+        return {
+            "machine": machine,
+            "method": method,
+            "characters_sent": len(text),
+            "entered": "not confirmed",
+            "note": "The phone does not say whether a text field took it. Look at the new screenshot.",
+        }
 
     def ui_press(self, machine: str, button: str | None, key: str | None) -> dict[str, Any]:
         phone = self._phone(machine, CHANGE)
@@ -290,7 +392,10 @@ class Control:
         target = {"scheme": parts.scheme, "host": host if parts.scheme in ("http", "https") else None}
         with self.audit.action("url_open", "change", machine, **target, bundle_id=bundle_id):
             result = phone.act("apps.open_url", {"url": url, "bundle_id": bundle_id})
-        return {"machine": machine, "opened": True, **redact(pick(result, ("bundle_id", "msg")))}
+        note = "The phone took the address. Look at the new screenshot to see whether it is open."
+        if "tap open" in str(result.get("msg", "")).casefold():
+            note = "It is not open yet: the phone asks whether to open it. Someone must tap Open."
+        return {"machine": machine, "sent": True, **redact(pick(result, ("bundle_id", "msg"))), "note": note}
 
     def app_uninstall(self, machine: str, bundle_id: str, token: str | None) -> dict[str, Any]:
         phone = self._phone(machine, DESTROY)
