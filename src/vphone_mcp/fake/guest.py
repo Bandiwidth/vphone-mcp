@@ -660,6 +660,21 @@ class FakeGuest:
     def _ui_ocr(self, _: dict[str, Any]) -> dict[str, Any]:
         return {"blocks": [{"text": "Demo Notes", "confidence": 0.98}], "count": 1, "engine": "fake"}
 
+    def _ui_element_attributes(self, params: dict[str, Any]) -> dict[str, Any]:
+        matches = self._matches(params)
+        index = params.get("index", 0)
+        if index >= len(matches):
+            raise GuestRefusal("not_found", "The fixture element could not be found.")
+        element = matches[index]
+        return {
+            "identifier": element.get("identifier", ""),
+            "pid": self._apps_foreground({})["pid"],
+            "role": element["role"],
+            "enabled": element.get("enabled", True),
+            "focused": element.get("focused", False),
+            "value": element.get("value", ""),
+        }
+
     def _ui_element_at(self, params: dict[str, Any]) -> dict[str, Any]:
         def distance(element: dict[str, Any]) -> float:
             return abs(element["x"] - params["x"]) + abs(element["y"] - params["y"])

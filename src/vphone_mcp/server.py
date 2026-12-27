@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import functools
+import hashlib
 import inspect
 import json
 import logging
+import os
 from collections.abc import Awaitable, Callable
 from typing import Annotated, Any, Literal
 
@@ -18,10 +20,13 @@ from pydantic import Field
 from .appaudit.service import Audits
 from .control import Control
 from .errors import PhoneError
+from .journeys import Journeys, JourneySteps, RunId, StepIndex
 from .lifecycle import Lifecycle
+from .locks import locked
 from .navigation import Navigation
 from .online.service import Online
 from .online.web import Web
+from .permissions import CHANGE, DESTROY
 from .support import note
 from .tools import Tools
 from .traffic.capture import Captures
@@ -41,6 +46,8 @@ it was tried on.
 For app-scoped browsing, launch the app, observe it with app_observe, then use app_step with the current
 observation and a new visible label to verify. Use explore_report to review recorded steps. Use only the routes
 requested by the user. Stop at prompts or actions that would change accounts, send data, or leave the app.
+For an approved sequence of visible labels, use journey_start, then journey_next with its next_index.
+If a run needs review, inspect the app. journey_resume only checks whether the expected checkpoint is visible.
 
 To use the device directly, launch the app and inspect its screenshot. Use screen_tap, screen_swipe, ui_type or
 ui_press. Each returns a new screenshot, and the next touch needs that one's screenshot_id. Positions are pixels of
@@ -165,6 +172,7 @@ def build_server(
     tools: Tools, control: Control, lifecycle: Lifecycle, captures: Captures, web: Callable[..., Any] = Web
 ) -> FastMCP:
     navigation = Navigation(tools, control)
+    journeys = Journeys(navigation)
     audits = Audits(tools, control.audit)
     online = Online(audits, web)
     traffic = Traffic(audits, captures, control.inbox)
@@ -172,7 +180,20 @@ def build_server(
 
     machine_locks: dict[str, anyio.Lock] = {}
 
-    def serialize(function: Callable[..., Awaitable[Any]]) -> Callable[..., Awaitable[Any]]:
+    def device_lease(machine: str):
+        windows = tools.machines.windows.get(machine)
+        configured = windows.folder if windows else tools.machines.library / machine
+        identifier = hashlib.sha256(os.fsencode(os.path.normcase(configured.resolve()))).hexdigest()
+        folder = tools.session.root.resolve() / "device-locks"
+        folder.mkdir(parents=True, mode=0o700, exist_ok=True)
+        if folder.resolve() != folder:
+            raise PhoneError("unsafe_session", "The device lock directory points somewhere else.")
+        path = folder / f"{identifier}.lock"
+        if path.is_symlink():
+            raise PhoneError("unsafe_session", "The device lock points somewhere else.")
+        return locked(path, "Another client is operating this phone.")
+
+    def serialize(function: Callable[..., Awaitable[Any]], permission: str | None) -> Callable[..., Awaitable[Any]]:
         signature = inspect.signature(function)
         if "machine" not in signature.parameters:
             return function
@@ -185,7 +206,16 @@ def build_server(
             if machine not in machine_locks:
                 machine_locks[machine] = anyio.Lock()
             async with machine_locks[machine]:
-                return await function(*args, **kwargs)
+                if not permission or not tools.machines.permissions.allows(permission):
+                    return await function(*args, **kwargs)
+                lease = await _run(device_lease, machine)
+                with anyio.CancelScope(shield=True):
+                    await _run(lease.__enter__)
+                try:
+                    return await function(*args, **kwargs)
+                finally:
+                    with anyio.CancelScope(shield=True):
+                        await _run(lease.__exit__, None, None, None)
 
         return on_machine
 
@@ -193,7 +223,8 @@ def build_server(
         def add(function: Any) -> Any:
             text = f"{inspect.getdoc(function)}\n\n{note(function.__name__.removeprefix('vphone_'))}"
             options = {"title": title, "annotations": annotations, "structured_output": False}
-            return server.tool(description=text, **options)(serialize(function))
+            permission = CHANGE if annotations is CHANGES else DESTROY if annotations is DESTROYS else None
+            return server.tool(description=text, **options)(serialize(function, permission))
 
         return add
 
@@ -270,6 +301,76 @@ def build_server(
     ) -> str:
         """Summarize recorded app navigation steps and link to before and after evidence."""
         return _dump(await _run(navigation.report, machine, bundle_id, session_id, limit))
+
+    @tool("Enter text in a focused app field", CHANGES)
+    async def vphone_app_type(
+        machine: Machine,
+        bundle_id: BundleId,
+        observation_id: ScreenshotId,
+        field_identifier: Annotated[str, Field(min_length=1, max_length=256)],
+        text: Annotated[str, Field(min_length=1, max_length=200)],
+        expected_value: Annotated[str, Field(min_length=1, max_length=1024)],
+        wait_seconds: Annotated[float, Field(ge=0, le=15, allow_inf_nan=False)] = 3,
+    ) -> str:
+        """Enter text into the observed app when the guest confirms focus on the named field.
+
+        Compare its resulting value without returning that value. Off unless changes are allowed.
+        """
+        return _dump(
+            await _run(
+                navigation.enter_text,
+                machine,
+                bundle_id,
+                observation_id,
+                field_identifier,
+                text,
+                expected_value,
+                wait_seconds,
+            )
+        )
+
+    @tool("Save an app journey", NOTES)
+    async def vphone_journey_start(machine: Machine, bundle_id: BundleId, steps: JourneySteps) -> str:
+        """Save up to 30 approved taps or scrolls with a source and destination label for each step."""
+        return _dump(await _run(journeys.start, machine, bundle_id, steps))
+
+    @tool("Advance an app journey", CHANGES)
+    async def vphone_journey_next(machine: Machine, run_id: RunId, step_index: StepIndex) -> str:
+        """Send at most one planned action and verify the destination. Off unless changes are allowed."""
+        return _dump(await _run(journeys.advance, machine, run_id, step_index))
+
+    @tool("Walk an approved app route", CHANGES)
+    async def vphone_journey_walk(
+        machine: Machine,
+        run_id: RunId,
+        step_index: StepIndex,
+        max_steps: Annotated[int, Field(ge=1, le=5)] = 3,
+    ) -> str:
+        """Advance a saved route up to five steps. Stop at the first unverified result.
+
+        Time is checked between steps. Off unless changes are allowed.
+        """
+        return _dump(await _run(journeys.walk, machine, run_id, step_index, max_steps))
+
+    @tool("Check an interrupted app journey", NOTES)
+    async def vphone_journey_resume(machine: Machine, run_id: RunId, step_index: StepIndex) -> str:
+        """Check a destination after an interruption and save the checkpoint if visible. Sends no input."""
+        return _dump(await _run(journeys.resume, machine, run_id, step_index))
+
+    @tool("Get app journey status")
+    async def vphone_journey_status(machine: Machine, run_id: RunId) -> str:
+        """Read checkpoints, the next index, and the current blocker from a saved journey."""
+        return _dump(await _run(journeys.status, machine, run_id))
+
+    @tool("Prepare to replay an app journey", NOTES)
+    async def vphone_journey_replay(machine: Machine, run_id: RunId) -> str:
+        """Create a fresh run of a saved route. Use journey_next to perform its actions."""
+        return _dump(await _run(journeys.replay, machine, run_id))
+
+    @tool("Compare an app journey replay")
+    async def vphone_journey_compare(machine: Machine, run_id: RunId) -> str:
+        """Compare a replay and its original route. A differing screen alone does not show a broken checkpoint."""
+        return _dump(await _run(journeys.compare, machine, run_id))
 
     @tool("Screen text")
     async def vphone_screen_text(

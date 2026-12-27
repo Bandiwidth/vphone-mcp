@@ -128,6 +128,8 @@ def test_tools_send_only_declared_params(tools, control, guest: FakeGuest):
     tools.apps_list("alpha", "all", 1, "c1")
     tools.app_info("alpha", "com.example.demonotes")
     tools.app_foreground("alpha")
+    guest.elements[1]["identifier"] = "new-note"
+    tools.machines.phone("alpha").call("ui.element.attributes", {"identifier": "new-note", "match": "exact"})
     tools.files_list("alpha", "/var/mobile", 1, "c0")
     tools.files_find("alpha", "/var/mobile", "txt", 1, "c0")
     tools.file_read("alpha", path, 0, 100)
@@ -203,6 +205,7 @@ def test_fake_answers_have_the_published_fields(guest: FakeGuest):
         "display.auto_lock.set": {"seconds": 0},
         "input.touch_sequence": {"events": [{"phase": "down", "x": 0, "y": 0, "delay_ms": 0}], "normalized": True},
         "ui.element_at": {"x": 1, "y": 1},
+        "ui.element.attributes": {"text": "New note"},
         "keychain.get": {"account": "demo@example.com"},
         "security.ca_install": {"pem": PEM, "force": True},
         "security.ca_remove": {"sha256": hashlib.sha256(b"\0\1\2").hexdigest(), "force": True},

@@ -210,13 +210,13 @@ class Screens:
                 )
         return picture
 
-    def require_same(self, phone: Phone, picture: Picture) -> None:
-        """Refuse a touch when the screen is not as it was in the picture."""
+    def require_same(self, phone: Phone, picture: Picture, *, match_frame: bool = True) -> None:
+        """Check the foreground and screen geometry. Coordinate input also checks the captured frame."""
         path = self._session.new_file(phone.name, "screenshots", f"check{phone.driver.image_suffix}")
         try:
             phone.screenshot(path)
             size = size_of(path)
-            frame = hashlib.sha256(path.read_bytes()).hexdigest() if picture.frame_digest else None
+            frame = hashlib.sha256(path.read_bytes()).hexdigest() if match_frame and picture.frame_digest else None
         finally:
             path.unlink(missing_ok=True)
         if self._turned(phone) != picture.degrees or size != picture.full:
@@ -239,7 +239,7 @@ class Screens:
                 "The foreground app changed or could not be reverified. Nothing was touched.",
                 hint=_TAKE_NEW,
             )
-        if picture.frame_digest and frame != picture.frame_digest:
+        if match_frame and picture.frame_digest and frame != picture.frame_digest:
             raise PhoneError("screen_changed", "The screen contents changed. Nothing was touched.", hint=_TAKE_NEW)
 
     def after(self, phone: Phone) -> tuple[dict[str, Any], Shown | None]:

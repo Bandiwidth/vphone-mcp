@@ -262,6 +262,24 @@ App steps require `VPHONE_MCP_ALLOW_CHANGES=on`. Each observation is single-use.
 
 With an already running phone and the same environment used to configure MCP, run `python scripts/verify_ios_navigation.py my-phone --probe-only` to check identity and readiness. For the live smoke test, enable changes and run without `--probe-only` while Settings opens on its main English-language screen. It looks for a unique General label, taps it and verifies About in the new screen. Results include a session ID and the step's evidence path.
 
+### Save and replay an app journey
+
+Use `vphone_journey_start` for a route you want to repeat. Each step has a visible `source_text`, a new visible `expected_text`, and either a unique `target_label` to tap or a `scroll` direction. For example, the [iOS fixture](fixtures/ios/README.md) has this route.
+
+```json
+[
+  {"source_text":"VPhone Fixture","target_label":"Edit note","expected_text":"Note editor"}
+]
+```
+
+Call `vphone_journey_next` with the saved run ID and current `next_index`. Each call sends at most one action. Use `vphone_journey_walk` to run a batch of up to five approved steps and stop at the first unresolved result. Each step checks that the correct app and source are visible and verifies the destination before advancing. A duplicate or missing target blocks the step before input. App build information, when available, is checked between steps.
+
+`vphone_journey_status` reopens saved progress. If the outcome of an input is uncertain, inspect the app and call `vphone_journey_resume`. It can record a visible destination and sends no input. `vphone_journey_replay` starts a fresh run of the same route, and `vphone_journey_compare` reports the first checkpoint missing from either run and differences in the recorded screen signatures.
+
+Journey records are under the configured artifacts root. MCP servers that share this root coordinate device-changing commands by the configured VM path. The app also remains accessible to independent clients such as its emulator window, so the existing stale-screen checks still apply. The runner follows the supplied route. For unfamiliar routes, use `vphone_app_observe` and `vphone_app_step` to inspect the next screen before saving a route.
+
+For text entry, focus a field, observe the app again, and call `vphone_app_type` with its accessibility identifier, the text to send, and the expected complete value. The guest must be able to verify the app process, focus, and field value. The tool reports whether the value matched and keeps the entered text and readback out of the response and action log. Use non-sensitive test values in the fixture.
+
 ### Use an app by its screenshots
 
 1. `vphone_app_launch` opens the app, or `vphone_url_open` opens a web address. The answer has a screenshot with a `screenshot_id`.

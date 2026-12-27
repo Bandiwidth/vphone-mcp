@@ -31,6 +31,7 @@ READ_ONLY_METHODS = frozenset(
         "logs.syslog",
         "methods.list",
         "security.ca_list",
+        "ui.element.attributes",
         "ui.element_at",
         "ui.ocr",
         "ui.tree",

@@ -11,6 +11,7 @@ from vphone_mcp.fake.guest import FakeGuest, GuestRefusal
 from vphone_mcp.fake.http_guest import FAKE_ECID, FakeHttpGuest
 from vphone_mcp.http_driver import VphonedHttpDriver
 from vphone_mcp.inbox import Inbox
+from vphone_mcp.journeys import Journeys, JourneyStep
 from vphone_mcp.machines import Machines, WindowsPhone
 from vphone_mcp.navigation import Navigation
 from vphone_mcp.permissions import Permissions
@@ -220,3 +221,200 @@ def test_polling_for_delayed_marker_sends_one_touch(setup, monkeypatch, previous
     result, _ = navigation.step("demo", app, shot["observation_id"], 100, 200, None, "Arrived", 2)
     assert checks >= 2 and len(guest.touches) == 1
     assert result["outcome"] == ("verified" if previously_observable else "sent_unverified")
+
+
+def route_fixture(guest):
+    root = guest.elements.copy()
+    editor = [
+        root[0] | {"label": "Editor"},
+        root[1] | {"label": "Back"},
+    ]
+
+    def walk(params):
+        guest.elements = root if guest.elements == editor else editor
+        return guest._input_touch_sequence(params)
+
+    guest.overrides["input.touch_sequence"] = walk
+    return [
+        JourneyStep(source_text="Demo Notes", target_label="New note", expected_text="Editor"),
+        JourneyStep(source_text="Editor", target_label="Back", expected_text="Demo Notes"),
+    ]
+
+
+def test_journey_checkpoints_survive_restart_and_replay(setup, monkeypatch):
+    guest, tools, control = setup
+    monkeypatch.setattr(Screens, "SETTLE", 0)
+    journeys = Journeys(Navigation(tools, control))
+    run = journeys.start("demo", "com.example.demonotes", route_fixture(guest))
+    run_id = run["run_id"]
+    first = journeys.advance("demo", run_id, 0)
+    assert first["state"] == "ready" and first["verified_steps"] == 1
+
+    new_session = Session(tools.session.root)
+    fresh_tools = Tools(tools.machines, new_session, read_image=lambda _: None)
+    fresh_control = Control(tools.machines, new_session, control.inbox)
+    restarted = Journeys(Navigation(fresh_tools, fresh_control))
+    assert restarted.status("demo", run_id)["next_index"] == 1
+    with pytest.raises(PhoneError) as stale:
+        restarted.advance("demo", run_id, 0)
+    assert stale.value.code == "stale_journey_cursor" and len(guest.touches) == 1
+    assert restarted.advance("demo", run_id, 1)["state"] == "complete"
+
+    replay = restarted.replay("demo", run_id)
+    replay_id = replay["run_id"]
+    assert replay["next_index"] == 0
+    assert restarted.advance("demo", replay_id, 0)["state"] == "ready"
+    pending = restarted.compare("demo", replay_id)
+    assert pending["verified_in_both"] == 1 and pending["first_unmatched_checkpoint"] == 1
+    assert restarted.advance("demo", replay_id, 1)["state"] == "complete"
+    matched = restarted.compare("demo", replay_id)
+    assert matched["verified_in_both"] == 2
+    assert matched["first_unmatched_checkpoint"] is None and matched["screen_differences"] == []
+
+
+def test_journey_checks_landed_action_without_resending(setup, monkeypatch):
+    guest, tools, control = setup
+    monkeypatch.setattr(Screens, "SETTLE", 0)
+    steps = route_fixture(guest)[:1]
+    walk = guest.overrides["input.touch_sequence"]
+
+    def uncertain(params):
+        walk(params)
+        raise GuestRefusal("timeout", "Input acknowledgement was lost.")
+
+    guest.overrides["input.touch_sequence"] = uncertain
+    journeys = Journeys(Navigation(tools, control))
+    run_id = journeys.start("demo", "com.example.demonotes", steps)["run_id"]
+    assert journeys.advance("demo", run_id, 0)["state"] == "needs_review"
+    assert journeys.advance("demo", run_id, 0)["state"] == "needs_review"
+    assert len(guest.touches) == 1
+    after = journeys.resume("demo", run_id, 0)
+    assert after["state"] == "complete"
+    assert after["checkpoints"][0]["recovery"] == "destination_observed"
+    assert len(guest.touches) == 1
+
+
+def test_journey_pauses_for_ambiguous_target(setup):
+    guest, tools, control = setup
+    journeys = Journeys(Navigation(tools, control))
+    steps = route_fixture(guest)
+    guest.elements.append(guest.elements[1] | {"y": 220})
+    run_id = journeys.start("demo", "com.example.demonotes", steps)["run_id"]
+    blocked = journeys.advance("demo", run_id, 0)
+    assert blocked["state"] == "blocked" and blocked["reason"] == "ambiguous_target"
+    assert blocked["next_index"] == 0
+    assert not guest.touches
+
+
+def test_journey_swipe_can_use_screen_marker_without_coordinates(setup, monkeypatch):
+    guest, tools, control = setup
+    monkeypatch.setattr(Screens, "SETTLE", 0)
+    route_fixture(guest)
+    journeys = Journeys(Navigation(tools, control))
+    step = JourneyStep(source_text="Demo Notes", expected_text="Editor", scroll="down")
+    run_id = journeys.start("demo", "com.example.demonotes", [step])["run_id"]
+    assert journeys.advance("demo", run_id, 0)["state"] == "complete"
+    touch = guest.touches[0]["events"]
+    assert touch[0]["y"] > touch[-1]["y"]
+
+
+def test_journey_can_tap_ocr_label_when_native_coordinates_are_unavailable(setup, monkeypatch):
+    guest, tools, control = setup
+    monkeypatch.setattr(Screens, "SETTLE", 0)
+    steps = route_fixture(guest)[:1]
+
+    def exact_ocr(_):
+        return [
+            {"text": e["label"], "x": 0.3, "y": 0.2, "width": 0.2, "height": 0.1}
+            for e in guest.elements
+            if e.get("visible")
+        ]
+
+    def no_positions(_):
+        raise GuestRefusal("unavailable", "Cannot bind accessibility coordinates to a unique foreground scene")
+
+    guest.overrides["ui.tree"] = no_positions
+    tools._read_image = exact_ocr
+    journeys = Journeys(Navigation(tools, control))
+    run_id = journeys.start("demo", "com.example.demonotes", steps)["run_id"]
+    assert journeys.advance("demo", run_id, 0)["state"] == "complete"
+    touch = guest.touches[0]["events"][0]
+    assert touch["x"] == pytest.approx(0.4, abs=0.01)
+    assert touch["y"] == pytest.approx(0.25, abs=0.01)
+
+
+def test_app_scoped_text_checks_focus_and_readback_without_returning_value(setup, monkeypatch):
+    guest, tools, control = setup
+    navigation = Navigation(tools, control)
+    guest.elements.append(
+        guest.elements[1]
+        | {
+            "role": "TextField",
+            "identifier": "note.body",
+            "value": "",
+            "focused": False,
+        }
+    )
+    field = guest.elements[-1]
+    observation, _ = navigation.observe("demo", "com.example.demonotes")
+    args = ("demo", "com.example.demonotes", observation["observation_id"], "note.body", "draft text", "draft text", 0)
+    with pytest.raises(PhoneError) as blocked:
+        navigation.enter_text(*args)
+    assert blocked.value.code == "field_unverified"
+    assert not guest.typed
+    field["focused"] = True
+    driver = tools.machines.phone("demo").driver
+    original_screenshot = driver.screenshot
+
+    def caret_changed(path):
+        capture = original_screenshot(path)
+        with Image.open(path) as original:
+            changed = original.convert("RGB")
+        changed.paste((255, 255, 255), (10, 20, 16, 32))
+        changed.save(path)
+        return capture
+
+    monkeypatch.setattr(driver, "screenshot", caret_changed)
+
+    def type_text(params):
+        field["value"] += params["text"]
+        return guest._input_type(params)
+
+    guest.overrides["input.type"] = type_text
+    result = navigation.enter_text(*args)
+    assert result == {"outcome": "verified", "evidence": "accessibility_value"}
+    assert guest.typed == "draft text"
+    assert "draft text" not in control.audit.path.read_text(encoding="utf-8")
+    with pytest.raises(PhoneError) as stale:
+        navigation.enter_text(*args)
+    assert stale.value.code == "stale_observation"
+    assert guest.typed == "draft text"
+
+
+def test_journey_pauses_after_the_app_build_changes(setup, monkeypatch):
+    guest, tools, control = setup
+    monkeypatch.setattr(Screens, "SETTLE", 0)
+    journeys = Journeys(Navigation(tools, control))
+    bundle_id = "com.example.demonotes"
+    run_id = journeys.start("demo", bundle_id, route_fixture(guest))["run_id"]
+    first = journeys.advance("demo", run_id, 0)
+    assert first["app_build"]["version"]
+    guest._app(bundle_id)["version"] = "99.0"
+    blocked = journeys.advance("demo", run_id, 1)
+    assert blocked["reason"] == "app_build_changed" and blocked["state"] == "blocked"
+    assert len(guest.touches) == 1
+
+
+def test_journey_walk_obeys_limit_and_rejects_duplicate_batch(setup, monkeypatch):
+    guest, tools, control = setup
+    monkeypatch.setattr(Screens, "SETTLE", 0)
+    journeys = Journeys(Navigation(tools, control))
+    run_id = journeys.start("demo", "com.example.demonotes", route_fixture(guest))["run_id"]
+    batch = journeys.walk("demo", run_id, 0, 1)
+    assert batch["advanced"] == 1 and batch["next_index"] == 1 and batch["state"] == "ready"
+    with pytest.raises(PhoneError) as stale:
+        journeys.walk("demo", run_id, 0, 2)
+    assert stale.value.code == "stale_journey_cursor" and len(guest.touches) == 1
+    finished = journeys.walk("demo", run_id, 1, 3)
+    assert finished["state"] == "complete" and finished["advanced"] == 1
+    assert len(guest.touches) == 2

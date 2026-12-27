@@ -76,6 +76,12 @@ TOOL_METHODS: dict[str, dict[str, tuple[tuple[str, ...], tuple[str, ...]]]] = {
         "display.orientation": ((), ("degrees", "fold_angle")),
     },
     "screen_element": {"ui.element_at": (("x", "y"), ("element",))},
+    "app_type": {
+        "ui.element.attributes": (
+            ("identifier", "match"),
+            ("identifier", "pid", "enabled", "focused", "role", "value"),
+        ),
+    },
     "screen_tap": {
         "device.info": ((), ("lock",)),
         "display.orientation": ((), ("degrees", "fold_angle")),

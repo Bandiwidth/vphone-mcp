@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import functools
+import hashlib
 import json
+import os
 import socket
 import sys
 import tempfile
@@ -15,10 +17,13 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 from vphone_mcp import support
+from vphone_mcp.locks import locked
 from vphone_mcp.machines import Config
 from vphone_mcp.server import INSTRUCTIONS
 
 READ_TOOLS = {
+    "vphone_journey_status",
+    "vphone_journey_compare",
     "vphone_app_observe",
     "vphone_explore_report",
     "vphone_app_audit",
@@ -52,6 +57,9 @@ READ_TOOLS = {
 }
 # These write to the session folder on this computer and are always on.
 NOTES_TOOLS = {
+    "vphone_journey_start",
+    "vphone_journey_resume",
+    "vphone_journey_replay",
     "vphone_coverage_set",
     "vphone_finding_record",
     "vphone_report_write",
@@ -59,7 +67,10 @@ NOTES_TOOLS = {
     "vphone_traffic_import",
 }
 CHANGE_TOOLS = {
+    "vphone_journey_next",
+    "vphone_journey_walk",
     "vphone_app_step",
+    "vphone_app_type",
     "vphone_app_install",
     "vphone_app_launch",
     "vphone_app_terminate",
@@ -170,6 +181,10 @@ REQUIRED = {
     "path": "/var/tmp/a",
     "screenshot_id": "0123abcd",
     "observation_id": "0123abcd",
+    "field_identifier": "editor",
+    "expected_value": "sample",
+    "run_id": "0" * 24,
+    "step_index": 0,
     "expected_text": "Editor",
     "seconds": 60,
     "source": "/var/tmp/a",
@@ -432,3 +447,61 @@ def test_real_server_starts_without_a_phone(tmp_path: Path):
     with server:
         with_server(["-m", "vphone_mcp"], check, env)
     assert [p.name for p in (tmp_path / "sessions").iterdir()] == ["audit.jsonl"]
+
+
+def test_journey_is_available_across_stdio_restarts(tmp_path: Path):
+    machine, bundle = "demo-phone", "com.example.demonotes"
+    args = ["-m", "vphone_mcp.fake.demo", "--data", str(tmp_path), "--allow-everything"]
+    state = {}
+
+    async def create(session: ClientSession) -> None:
+        run = await call_on(
+            session,
+            machine,
+            "journey_start",
+            bundle_id=bundle,
+            steps=[
+                {"source_text": "Different screen", "target_label": "New note", "expected_text": "Editor"},
+            ],
+        )
+        state["id"] = run["run_id"]
+        assert run["state"] == "ready" and run["next_index"] == 0
+
+    async def reopen(session: ClientSession) -> None:
+        run = await call_on(session, machine, "journey_status", run_id=state["id"])
+        assert run["state"] == "ready" and run["total_steps"] == 1
+        blocked = await call_on(session, machine, "journey_next", run_id=state["id"], step_index=0)
+        assert blocked["reason"] == "source_label_missing"
+        replay = await call_on(session, machine, "journey_replay", run_id=state["id"])
+        comparison = await call_on(session, machine, "journey_compare", run_id=replay["run_id"])
+        assert comparison["first_unmatched_checkpoint"] == 0 and comparison["baseline_state"] == "blocked"
+
+    with_server(args, create)
+    with_server(args, reopen)
+
+
+def test_device_change_waits_for_another_process_lease(tmp_path: Path):
+    machine = "demo-phone"
+
+    async def check(session: ClientSession) -> None:
+        await call_on(session, machine, "machine_status")
+        folder = tmp_path / "sessions" / "device-locks"
+        folder.mkdir(parents=True)
+        configured = (tmp_path / "library" / machine).resolve()
+        identifier = hashlib.sha256(os.fsencode(os.path.normcase(configured))).hexdigest()
+        finished = anyio.Event()
+
+        async def unlock():
+            await call_on(session, machine, "screen_unlock", look=False)
+            finished.set()
+
+        async with anyio.create_task_group() as group:
+            with locked(folder / f"{identifier}.lock", "test lock"):
+                group.start_soon(unlock)
+                with anyio.move_on_after(1):
+                    await finished.wait()
+                assert not finished.is_set()
+            with anyio.fail_after(10):
+                await finished.wait()
+
+    with_server(["-m", "vphone_mcp.fake.demo", "--data", str(tmp_path), "--allow-everything"], check)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import time
+import unicodedata
 from dataclasses import dataclass
 from typing import Any
 
@@ -12,6 +13,7 @@ from .control import Control
 from .errors import PhoneError
 from .inbox import check_bundle_id
 from .permissions import CHANGE
+from .phone import Phone
 from .picture import Shown
 from .redact import redact
 from .screen import Screens, foreground_identity
@@ -19,6 +21,7 @@ from .session import Session
 from .tools import Tools
 
 Row = dict[str, Any]
+_TEXT_ROLES = {"textfield", "textview", "textarea", "searchfield", "axtextfield", "axtextarea"}
 
 
 @dataclass(frozen=True)
@@ -166,6 +169,77 @@ class Navigation:
         if after:
             result["observation"] = after
         return result, image
+
+    def enter_text(
+        self,
+        machine: str,
+        bundle_id: str,
+        observation_id: str,
+        identifier: str,
+        text: str,
+        expected_value: str,
+        wait_seconds: float,
+    ) -> Row:
+        """Send text only after confirming a focused field in the observed app."""
+        self.tools.machines.permissions.require(CHANGE)
+        phone = self.tools.machines.phone(machine)
+        before = self._latest.get(machine)
+        if before is None or before.id != observation_id or before.bundle_id != bundle_id:
+            raise PhoneError("stale_observation", "Observe this app on this phone before entering text.")
+        picture = Screens.find(phone, observation_id)
+        if not identifier.strip() or not text or any(unicodedata.category(ch) == "Cc" for ch in text):
+            raise PhoneError("invalid_text", "Use an exact field identifier and a single line of text.")
+        if picture.foreground is None or picture.foreground[1] is None:
+            raise PhoneError("foreground_unverified", "The app's foreground process ID is unavailable.")
+        # Typing uses the focused field as its target. The keyboard or caret can change the pixels.
+        self.tools.screens.require_same(phone, picture, match_frame=False)
+        pid = picture.foreground[1]
+        current = self._field_value(phone, pid, identifier)
+        if current == expected_value:
+            raise PhoneError("invalid_expectation", "The field already contains the expected value.")
+        if foreground_identity(phone) != picture.foreground:
+            raise PhoneError("screen_changed", "The app changed before text could be sent.")
+        if phone.picture(observation_id, use=True) is None:
+            raise PhoneError("stale_observation", "The observation changed before text could be sent.")
+        self._latest.pop(machine, None)
+        try:
+            self.control.ui_type(machine, text, "auto")
+        except PhoneError as error:
+            return {"outcome": "unknown", "reason": error.code}
+
+        deadline = time.monotonic() + wait_seconds
+        while True:
+            try:
+                if foreground_identity(phone) != picture.foreground:
+                    return {"outcome": "context_unverified"}
+                current = self._field_value(phone, pid, identifier)
+                if current == expected_value and foreground_identity(phone) == picture.foreground:
+                    return {"outcome": "verified", "evidence": "accessibility_value"}
+            except PhoneError as error:
+                return {"outcome": "sent_unverified", "reason": error.code}
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return {"outcome": "sent_unverified"}
+            time.sleep(min(0.25, remaining))
+
+    @staticmethod
+    def _field_value(phone: Phone, pid: int, identifier: str) -> str:
+        try:
+            field = phone.call("ui.element.attributes", {"identifier": identifier, "match": "exact"})
+        except PhoneError as error:
+            raise PhoneError(error.code, "The guest could not verify the requested text field.") from None
+        role = "".join(ch for ch in str(field.get("role", "")).casefold() if ch.isalpha())
+        if (
+            type(field.get("pid")) is not int
+            or field["pid"] != pid
+            or field.get("identifier") != identifier
+            or field.get("enabled") is not True
+            or field.get("focused") is not True
+            or role not in _TEXT_ROLES
+            or not isinstance(field.get("value"), str)
+        ):
+            raise PhoneError("field_unverified", "The requested non-secure text field is not verified as focused.")
+        return field["value"]
 
     def _observe_after(
         self, machine: str, bundle_id: str, before: Observation, marker: str | None, wait_seconds: float
