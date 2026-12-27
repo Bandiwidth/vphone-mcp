@@ -90,6 +90,9 @@ SECRET_TOOLS = {
     "vphone_traffic_export",
 }
 
+# These contact other computers than the phone.
+CONTACT_TOOLS = {"vphone_library_check", "vphone_server_check"}
+
 
 def with_server(args: list[str], check, env: dict[str, str] | None = None) -> None:
     async def run() -> None:
@@ -105,7 +108,8 @@ def with_server(args: list[str], check, env: dict[str, str] | None = None) -> No
 def test_demo_server(tmp_path: Path):
     async def check(session: ClientSession) -> None:
         listed = (await session.list_tools()).tools
-        assert {t.name for t in listed} == READ_TOOLS | NOTES_TOOLS | CHANGE_TOOLS | DESTROY_TOOLS | SECRET_TOOLS
+        others = CHANGE_TOOLS | DESTROY_TOOLS | SECRET_TOOLS | CONTACT_TOOLS
+        assert {t.name for t in listed} == READ_TOOLS | NOTES_TOOLS | others
         assert {t.name for t in listed if t.annotations.readOnlyHint} == READ_TOOLS
         assert {t.name for t in listed if t.annotations.destructiveHint} == DESTROY_TOOLS
         assert all(t.description for t in listed)
@@ -186,7 +190,7 @@ def test_an_app_can_be_audited_and_reported(tmp_path: Path):
     async def check(session: ClientSession) -> None:
         for machine in ("demo-phone", "demo-windows-phone"):
             call = functools.partial(call_on, session, machine, bundle_id="com.example.demonotes")
-            assert (await call("app_collect"))["saved_files"] == 14
+            assert (await call("app_collect"))["saved_files"] == 15
             await call_on(session, machine, "logs_capture", seconds=0.1)
             leads = (await call("app_audit"))["leads"]
             lead = next(row["id"] for row in leads if "database" in row["title"])
@@ -231,6 +235,24 @@ def test_traffic_can_be_recorded_audited_and_reported(tmp_path: Path):
             for file in (await on("report_write", **app))["files"].values():
                 text = Path(file["path"]).read_text(encoding="utf-8")
                 assert "Sign-in does not use PKCE" in text and "not-a-real" not in text
+
+    args = ["-m", "vphone_mcp.fake.demo", "--data", str(tmp_path), "--allow-everything"]
+    with_server(args, check)
+
+
+def test_servers_and_libraries_can_be_checked_and_reported(tmp_path: Path):
+    async def check(session: ClientSession) -> None:
+        for machine in ("demo-phone", "demo-windows-phone"):
+            call = functools.partial(call_on, session, machine, bundle_id="com.example.demonotes")
+            await call("app_collect")
+            await call("app_audit")
+            found = await call("server_check", hosts=["www.example.com", "auth.example.com"])
+            assert [row["state"] for row in found["servers"]] == ["checked", "checked"]
+            assert (await call("library_check"))["leads"]
+            for file in (await call("report_write"))["files"].values():
+                text = Path(file["path"]).read_text(encoding="utf-8")
+                assert "The server still accepts TLS 1.0 or 1.1" in text
+                assert "A library has publicly known weaknesses" in text and "not-a-real" not in text
 
     args = ["-m", "vphone_mcp.fake.demo", "--data", str(tmp_path), "--allow-everything"]
     with_server(args, check)
@@ -303,6 +325,13 @@ def test_machines_can_be_made_used_and_deleted(tmp_path: Path):
         {"VPHONE_MCP_ALLOW_DESTRUCTIVE": "true"},
         {"VPHONE_MCP_ALLOW_SECRETS": "all"},
         {"VPHONE_MCP_ALLOW_SECRETS": "on"},
+        {"VPHONE_MCP_ALLOW_LIBRARY_CHECK": "yes"},
+        {"VPHONE_MCP_CHECK_HOSTS": "*"},
+        {"VPHONE_MCP_CHECK_HOSTS": "*.com"},
+        {"VPHONE_MCP_CHECK_HOSTS": "api.example.com, 10.0.0.1"},
+        {"VPHONE_MCP_CHECK_HOSTS": "api.example.com:8443"},
+        {"VPHONE_MCP_CHECK_HOSTS": "https://api.example.com"},
+        {"VPHONE_MCP_CHECK_HOSTS": "localhost"},
     ],
 )
 def test_unclear_permission_settings_stop_the_server(env: dict[str, str]):

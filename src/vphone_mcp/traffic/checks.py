@@ -192,10 +192,10 @@ def _oauth(exchange: Exchange) -> Iterator[tuple[str, str, str]]:
     if "grant_type" in form and form.get("client_secret"):
         yield "OAUTH-CLIENT-SECRET", "sent, body, client_secret", MARK
     if exchange.url.path.endswith(("/.well-known/openid-configuration", "/.well-known/oauth-authorization-server")):
-        yield from _server_options(exchange.response.body.json)
+        yield from server_options(exchange.response.body.json)
 
 
-def _server_options(options: Any) -> Iterator[tuple[str, str, str]]:
+def server_options(options: Any) -> Iterator[tuple[str, str, str]]:
     if not isinstance(options, dict):
         return
 

@@ -46,6 +46,8 @@ class Ledger:
         self.app: dict[str, Any] = {}
         self.audits: list[dict[str, Any]] = []
         self.traffic: list[dict[str, Any]] = []
+        self.servers: list[dict[str, Any]] = []
+        self.weaknesses: list[dict[str, Any]] = []
         self.findings: dict[str, dict[str, Any]] = {}
         self.coverage: dict[str, dict[str, Any]] = {}
         self.damaged = 0
@@ -58,6 +60,7 @@ class Ledger:
 
     def load(self) -> None:
         self.app, self.audits, self.traffic, self.findings, self.coverage = {}, [], [], {}, {}
+        self.servers, self.weaknesses = [], []
         self.damaged = 0
         if not (self.session.folder / self._name).exists():
             return
@@ -70,6 +73,8 @@ class Ledger:
                 self.audits.append(row)
             elif kind == "traffic" and _is_traffic(row):
                 self.traffic.append(row)
+            elif kind in ("servers", "weaknesses") and _is_online(row, "servers" if kind == "servers" else "libraries"):
+                getattr(self, kind).append(row)
             elif kind == "finding" and _is_finding(row):
                 self.findings[row["id"]] = row
             elif kind == "coverage" and row.get("control") in CONTROLS and row.get("status") in COVERAGE:
@@ -104,12 +109,12 @@ class Ledger:
 
     def observations(self) -> dict[str, dict[str, Any]]:
         """All leads of all audits, each as last seen."""
-        audits = (*self.audits, *self.traffic)
+        audits = (*self.audits, *self.traffic, *self.servers, *self.weaknesses)
         return {row["id"]: row for audit in audits for row in audit["observations"] if _is_observation(row)}
 
     def _last(self) -> list[dict[str, Any]]:
-        """The last audit of the files and the last one of the traffic. Neither replaces the other."""
-        return [*self.audits[-1:], *self.traffic[-1:]]
+        """The last one of each kind. None replaces another kind."""
+        return [*self.audits[-1:], *self.traffic[-1:], *self.servers[-1:], *self.weaknesses[-1:]]
 
     def newest(self) -> dict[str, dict[str, Any]]:
         return {row["id"]: row for audit in self._last() for row in audit["observations"] if _is_observation(row)}
@@ -166,6 +171,16 @@ def _is_traffic(row: dict[str, Any]) -> bool:
         and all(isinstance(row.get(name), list) for name in (*texts, *tables))
         and all(isinstance(item, str) for name in texts for item in row[name])
         and all(isinstance(item, dict) for name in tables for item in row[name])
+    )
+
+
+def _is_online(row: dict[str, Any], table: str) -> bool:
+    texts = ("not_checked", "controls_checked")
+    return (
+        isinstance(row.get("observations"), list)
+        and all(isinstance(row.get(name), list) for name in (*texts, table))
+        and all(isinstance(item, str) for name in texts for item in row[name])
+        and all(isinstance(item, dict) for item in row[table])
     )
 
 

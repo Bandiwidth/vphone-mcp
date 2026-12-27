@@ -71,7 +71,7 @@ def later(audits: Audits, machines: Machines) -> Audits:
 
 def test_from_saved_files_to_report(audits: Audits, tools: Tools, guest: FakeGuest):
     collected = audits.app_collect("alpha", APP)
-    assert collected["saved_files"] == 14 and collected["skipped"] == [] and collected["notes"] == []
+    assert collected["saved_files"] == 15 and collected["skipped"] == [] and collected["notes"] == []
     tools.logs_capture("alpha", 1, None, None, 100, None, None, None)
     asked = len(guest.requests)
     result = audits.app_audit("alpha", APP, None)
@@ -83,7 +83,10 @@ def test_from_saved_files_to_report(audits: Audits, tools: Tools, guest: FakeGue
         "The app writes secrets to the system log",
         "A required reason API is declared without a reason",
     }
-    assert result["libraries"] == [{"name": "DemoKit", "version": "5.4.0", "kind": "CocoaPods"}]
+    assert result["libraries"] == [
+        {"name": "DemoKit", "version": "5.4.0", "kind": "CocoaPods"},
+        {"name": "left-pad", "version": "1.1.0", "kind": "npm"},
+    ]
     assert any("notes.sqlite" in text for text in result["not_checked"])
 
     database_view = audits.database_read("alpha", DB, "SELECT * FROM accounts", 10, None)
@@ -426,7 +429,7 @@ def test_comparison_with_an_earlier_session(audits: Audits, machines: Machines, 
 def comparison(now: Audits, old: str, machines: Machines) -> list[dict]:
     from vphone_mcp.appaudit.ledger import compare
 
-    return compare(now._ledger("alpha", APP, old), now._ledger("alpha", APP, None))
+    return compare(now.ledger("alpha", APP, old), now.ledger("alpha", APP, None))
 
 
 def test_an_earlier_session_can_go_on(audits: Audits, machines: Machines):

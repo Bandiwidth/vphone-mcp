@@ -191,6 +191,7 @@ def _demo_program() -> dict[str, bytes]:
         "Info.plist": plistlib.dumps(settings, fmt=plistlib.FMT_BINARY),
         "PrivacyInfo.xcprivacy": plistlib.dumps(privacy),
         "config.json": json.dumps(config).encode(),
+        "package.json": b'{"dependencies": {"left-pad": "^1.1.0"}}',
         "main.jsbundle": b"var cipher='AES/ECB/PKCS7Padding';",
         "Frameworks/DemoKit.framework/Info.plist": plistlib.dumps(library),
     }
@@ -507,7 +508,11 @@ class FakeGuest:
         app = self._app(params["bundle_id"])
         return {k: v for k, v in app.items() if k != "pid"} | {
             "running": app["pid"] > 0,
-            "entitlements": {"application-identifier": f"DEMO.{app['bundle_id']}", "get-task-allow": True},
+            "entitlements": {
+                "application-identifier": f"DEMO.{app['bundle_id']}",
+                "com.apple.developer.associated-domains": ["applinks:www.example.com"],
+                "get-task-allow": True,
+            },
         }
 
     def _app(self, bundle_id: str) -> dict[str, Any]:

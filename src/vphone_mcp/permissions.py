@@ -108,6 +108,9 @@ class Permissions:
         return switches.get(permission, permission in self.secrets)
 
     def allows_host(self, host: str) -> bool:
+        # Only a plain name of one server. Anything else could mean another server to whatever connects to it.
+        if len(host) > 253 or host.startswith("*") or not _HOST.fullmatch(host):
+            return False
         return any(host == name or name.startswith("*.") and host.endswith(name[1:]) for name in self.hosts)
 
     def require(self, permission: str) -> None:

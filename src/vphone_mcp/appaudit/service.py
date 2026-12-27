@@ -100,7 +100,7 @@ class Audits:
         current = self.tools.session
         return current if session_id in (None, current.id) else Session.open(current.root, session_id)
 
-    def _ledger(self, machine: str, bundle_id: str, session_id: str | None) -> Ledger:
+    def ledger(self, machine: str, bundle_id: str, session_id: str | None) -> Ledger:
         session = self.session(machine, session_id)
         ledger = Ledger(session, machine, check_bundle_id(bundle_id))
         if not ledger.exists:
@@ -227,7 +227,7 @@ class Audits:
     # MARK: Audit
 
     def app_audit(self, machine: str, bundle_id: str, session_id: str | None) -> Row:
-        ledger = self._ledger(machine, bundle_id, session_id)
+        ledger = self.ledger(machine, bundle_id, session_id)
         session, app = ledger.session, ledger.app
         if not app:
             raise PhoneError("nothing_collected", "The app's files are not saved yet.", hint="Call app_collect first.")
@@ -514,7 +514,7 @@ class Audits:
     def program_search(
         self, machine: str, bundle_id: str, text: str, offset: int, limit: int, session_id: str | None
     ) -> Row:
-        ledger = self._ledger(machine, bundle_id, session_id)
+        ledger = self.ledger(machine, bundle_id, session_id)
         session = ledger.session
         source = ledger.app.get("program_path")
         rows = [row for row in session.artifacts(machine) if source and row["source"] == source]
@@ -604,7 +604,7 @@ class Audits:
         texts: dict[str, str | None],
         session_id: str | None,
     ) -> Row:
-        ledger = self._ledger(machine, bundle_id, session_id)
+        ledger = self.ledger(machine, bundle_id, session_id)
         given: Row = {name: value for name, value in texts.items() if value is not None}
         if set(given) - set(TEXT_FIELDS):
             raise PhoneError("internal", "Unknown field of a finding.")
@@ -693,7 +693,7 @@ class Audits:
     def coverage_set(
         self, machine: str, bundle_id: str, control: str, status: str, note: str | None, session_id: str | None
     ) -> Row:
-        ledger = self._ledger(machine, bundle_id, session_id)
+        ledger = self.ledger(machine, bundle_id, session_id)
         if control not in CONTROLS or status not in COVERAGE:
             raise _bad("Unknown MASVS control or status.")
         if status in ("no_issue_found", "not_applicable") and not (note and note.strip()):
@@ -705,7 +705,7 @@ class Audits:
         return {"session": ledger.session.id, "control": redact(row)}
 
     def audit_status(self, machine: str, bundle_id: str, finding_id: str | None, session_id: str | None) -> Row:
-        ledger = self._ledger(machine, bundle_id, session_id)
+        ledger = self.ledger(machine, bundle_id, session_id)
         head = {"machine": machine, "bundle_id": bundle_id, "session": ledger.session.id}
         if finding_id:
             finding = ledger.findings.get(finding_id)
@@ -721,6 +721,8 @@ class Audits:
             "audits": len(ledger.audits),
             "last_audit": ledger.audits[-1].get("time") if ledger.audits else None,
             "last_traffic_audit": ledger.traffic[-1].get("time") if ledger.traffic else None,
+            "last_server_check": ledger.servers[-1].get("time") if ledger.servers else None,
+            "last_library_check": ledger.weaknesses[-1].get("time") if ledger.weaknesses else None,
             "blocked_hosts": redact(ledger.traffic[-1].get("blocked", [])[:50]) if ledger.traffic else [],
             "findings": kept,
             "findings_total": len(findings),
@@ -778,13 +780,13 @@ class Audits:
         earlier_session: str | None,
         session_id: str | None,
     ) -> Row:
-        ledger = self._ledger(machine, bundle_id, session_id)
+        ledger = self.ledger(machine, bundle_id, session_id)
         session = ledger.session
         comparison = None
         if earlier_session:
             if earlier_session == session.id:
                 raise _bad("The earlier session is the same as this one.")
-            earlier = self._ledger(machine, bundle_id, earlier_session)
+            earlier = self.ledger(machine, bundle_id, earlier_session)
             rows = compare(earlier, ledger)
             if confirmed_only:
                 sure = {n for n, f in ledger.findings.items() if f["status"] in ("confirmed", "fixed")}
@@ -818,6 +820,8 @@ class Audits:
             app=redact(app),
             audit=redact(ledger.audits[-1]) if ledger.audits else None,
             traffic=redact(ledger.traffic[-1]) if ledger.traffic else None,
+            servers=redact(ledger.servers[-1]) if ledger.servers else None,
+            weaknesses=redact(ledger.weaknesses[-1]) if ledger.weaknesses else None,
             findings=redact(list(ledger.findings.values())),
             leads=redact(ledger.unrecorded()),
             controls=redact(ledger.controls()),
