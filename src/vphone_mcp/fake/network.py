@@ -10,15 +10,23 @@ import json
 from pathlib import Path
 from typing import Any
 
+from ..locks import locked
+
 MODES = ("nat", "tunnel", "none")
 _PROXY = ("intercept", "interceptUDP", "interceptDNS", "interceptBlockQUIC")
 
 
 def _read(path: Path) -> dict[str, Any] | None:
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        with locked(path.with_suffix(".lock"), "The test guest is updating its network settings."):
+            return json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return None
+
+
+def _write(path: Path, network: dict[str, Any]) -> None:
+    with locked(path.with_suffix(".lock"), "The test guest is updating its network settings."):
+        path.write_text(json.dumps(network), encoding="utf-8")
 
 
 def saved(folder: Path) -> dict[str, Any]:
@@ -28,11 +36,11 @@ def saved(folder: Path) -> dict[str, Any]:
 def save(folder: Path, network: dict[str, Any]) -> None:
     if network["mode"] != "tunnel":
         network = {k: v for k, v in network.items() if k not in _PROXY}
-    (folder / "network.json").write_text(json.dumps(network), encoding="utf-8")
+    _write(folder / "network.json", network)
 
 
 def start(folder: Path) -> None:
-    (folder / "live.json").write_text(json.dumps(saved(folder)), encoding="utf-8")
+    _write(folder / "live.json", saved(folder))
 
 
 def stop(folder: Path) -> None:
