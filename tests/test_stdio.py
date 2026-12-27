@@ -446,7 +446,10 @@ def test_real_server_starts_without_a_phone(tmp_path: Path):
     }
     with server:
         with_server(["-m", "vphone_mcp"], check, env)
-    assert [p.name for p in (tmp_path / "sessions").iterdir()] == ["audit.jsonl"]
+    sessions = tmp_path / "sessions"
+    assert sorted(p.name for p in sessions.iterdir()) == ["audit.jsonl", "device-locks"]
+    leases = list((sessions / "device-locks").iterdir())
+    assert len(leases) == 2 and all(path.is_file() and path.suffix == ".lock" for path in leases)
 
 
 def test_journey_is_available_across_stdio_restarts(tmp_path: Path):
