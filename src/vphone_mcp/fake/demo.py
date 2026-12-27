@@ -27,6 +27,7 @@ from ..tools import Tools
 from ..traffic.capture import Captures
 from .guest import FakeGuest, make_ipa
 from .http_guest import FAKE_ECID, FakeHttpGuest
+from .online import FakeWeb
 from .programs import FakeSystem, note_start
 from .traffic import ThreadLauncher, demo_har
 
@@ -127,9 +128,10 @@ def main() -> None:
     parser.add_argument("--allow-everything", action="store_true", help="turn on every tool, for the fake phones only")
     options = parser.parse_args()
     data = options.data.expanduser().resolve()
-    permissions = Permissions(True, True, frozenset(SECRETS)) if options.allow_everything else Permissions()
+    everything = Permissions(True, True, frozenset(SECRETS), hosts=("*.example.com",), libraries=True)
+    permissions = everything if options.allow_everything else Permissions()
     logging.basicConfig(stream=sys.stderr, level=logging.WARNING)
-    build_server(*build(data, permissions)).run(transport="stdio")
+    build_server(*build(data, permissions), web=FakeWeb).run(transport="stdio")
 
 
 if __name__ == "__main__":

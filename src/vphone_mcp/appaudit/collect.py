@@ -9,12 +9,17 @@ from typing import Any
 from ..errors import PhoneError
 from ..guest_path import check_guest_path
 from ..phone import Phone
+from . import package
+from .stored import COOKIE_FILE
 
 DATABASES = (".sqlite", ".sqlite3", ".db", ".store")
 MAX_FILES = 150
 MAX_TOTAL_BYTES = 200 << 20
 MAX_FILE_BYTES = 16 << 20
 MAX_DATABASE_FILE_BYTES = 64 << 20
+# The app's own program comes on top of the total.
+MAX_PROGRAM_BYTES = 200 << 20
+MAX_GROUPS = 10
 
 # Small pages: vphone can lose replies of more than about 8 KB.
 _PAGE = 50
@@ -35,10 +40,12 @@ _BUNDLE_PATTERNS = (
     ".yml",
     ".txt",
 )
-_DATA_PATTERNS = ("Preferences/", ".sqlite", ".db", ".store", ".json", ".plist", ".xml", ".txt", ".log")
+_DATA_PATTERNS = (COOKIE_FILE, "Preferences/", ".sqlite", ".db", ".store", ".json", ".plist", ".xml", ".txt", ".log")
 _TEXT = (
     ".plist .xcprivacy .json .js .jsbundle .env .pem .key .config .conf .lock .xml .yaml .yml .txt .log .html".split()
 )
+_SHARED = "/private/var/mobile/Containers/Shared/AppGroup/"
+_MAX_NAMES = 3000
 _BORING = (".storyboardc/", ".nib/", ".lproj/", "/_CodeSignature/", "/SC_Info/", "/node_modules/")
 
 
@@ -64,11 +71,60 @@ def app_folders(info: dict[str, Any]) -> tuple[str | None, str | None, list[str]
     return folders[0], folders[1], notes
 
 
+def shared_folders(info: dict[str, Any]) -> tuple[list[dict[str, str]], list[str]]:
+    """The folders the app shares with others of its group, if they are where iOS keeps them."""
+    groups = info.get("group_containers")
+    found: list[dict[str, str]] = []
+    notes = []
+    for name, value in sorted(groups.items()) if isinstance(groups, dict) else ():
+        try:
+            path = check_guest_path(str(value or ""))
+        except PhoneError:
+            path = ""
+        if not path.startswith(_SHARED) or len(path) == len(_SHARED):
+            notes.append("The phone gave no usable path for a shared folder, so nothing was taken from there.")
+        elif len(found) >= MAX_GROUPS:
+            notes.append(f"The app shares more than {MAX_GROUPS} folders. The others were left out.")
+            break
+        else:
+            found.append({"group": name[:200], "path": path})
+    return found, notes
+
+
+def program_path(walker: Walker, bundle: str, info: dict[str, Any]) -> str | None:
+    """The app's own program, by the name the phone gives, or that of the app's folder."""
+    names = (posixpath.basename(str(info.get("executable") or "")), posixpath.basename(bundle).removesuffix(".app"))
+    entries = walker.entries(bundle) or {}
+    name = next((name for name in names if name and (entries.get(name) or {}).get("type") == "file"), None)
+    try:
+        return check_guest_path(f"{bundle}/{name}") if name else None
+    except PhoneError:
+        return None
+
+
+def names_inside(walker: Walker, bundle: str) -> tuple[list[str], list[str]]:
+    """Names in the app that the checks look at without opening the files, and notes about what is missing."""
+    names: dict[str, None] = {}
+    notes = []
+    for folder in ("", "Frameworks", "PlugIns"):
+        top = (walker.entries(bundle) or {}).get(folder) if folder else {"type": "dir"}
+        if top and top.get("type") == "dir":
+            for name in walker.entries(f"{bundle}/{folder}".rstrip("/")) or ():
+                names[f"{folder}/{name}".lstrip("/")] = None
+    for pattern in package.LEFTOVERS:
+        found, more = walker.find(bundle, pattern)
+        names |= dict.fromkeys(path[len(bundle) + 1 :] for path in found)
+        if more:
+            notes.append(f"The app's program folder has more '{pattern}' files than the phone lists.")
+    return list(names)[:_MAX_NAMES], notes
+
+
 class Walker:
     """Lists folders on the phone and remembers them."""
 
     def __init__(self, phone: Phone, roots: list[str]) -> None:
         self.phone, self.roots = phone, roots
+        self.program: str | None = None
         self._folders: dict[str, dict[str, dict[str, Any]] | None] = {}
 
     def entries(self, folder: str) -> dict[str, dict[str, Any]] | None:
@@ -137,7 +193,7 @@ class Walker:
         return found, True
 
 
-def _priority(path: str, bundle: str | None, data: str | None) -> int | None:
+def _priority(path: str, bundle: str | None, stores: list[str]) -> int | None:
     """Lower comes first. None: not useful for any check."""
     name = posixpath.basename(path)
     lower = name.casefold()
@@ -147,7 +203,7 @@ def _priority(path: str, bundle: str | None, data: str | None) -> int | None:
         inside = path[len(bundle) + 1 :]
         if inside in ("Info.plist", "PrivacyInfo.xcprivacy"):
             return 0
-        if lower.endswith(".xcprivacy"):
+        if lower.endswith(".xcprivacy") or inside == package.PROFILE:
             return 1
         if name == "Info.plist":
             return 1 if inside.startswith(("Frameworks/", "PlugIns/")) and inside.count("/") == 2 else None
@@ -158,7 +214,9 @@ def _priority(path: str, bundle: str | None, data: str | None) -> int | None:
         if any(word in lower for word in ("config", "secret", "service", "setting", "key", "amplify", "aws")):
             return 3 if lower.endswith(tuple(_TEXT)) else None
         return 6 if lower.endswith(tuple(_TEXT)) else None
-    if data and path.startswith(data + "/"):
+    if any(path.startswith(store + "/") for store in stores):
+        if lower.endswith(COOKIE_FILE):
+            return 4
         if "/Library/Preferences/" in path:
             return 4 if lower.endswith(".plist") else None
         if is_database(path):
@@ -167,13 +225,19 @@ def _priority(path: str, bundle: str | None, data: str | None) -> int | None:
     return None
 
 
-def candidates(walker: Walker, bundle: str | None, data: str | None) -> tuple[list[str], list[str]]:
+def limit_of(walker: Walker, path: str) -> int:
+    if path == walker.program:
+        return MAX_PROGRAM_BYTES
+    return MAX_DATABASE_FILE_BYTES if is_database(path) else MAX_FILE_BYTES
+
+
+def candidates(walker: Walker, bundle: str | None, stores: list[str]) -> tuple[list[str], list[str]]:
     """Files worth saving, the most useful first, and notes about what the search may have missed."""
     paths: dict[str, int] = {}
     notes: list[str] = []
 
     def add(path: str) -> None:
-        rank = _priority(path, bundle, data)
+        rank = 1 if path == walker.program else _priority(path, bundle, stores)
         if rank is not None:
             try:
                 path.encode()
@@ -191,11 +255,11 @@ def candidates(walker: Walker, bundle: str | None, data: str | None) -> tuple[li
                 for name in walker.entries(f"{bundle}/{group}") or ():
                     if name.endswith((".framework", ".appex")):
                         add(f"{bundle}/{group}/{name}/Info.plist")
-    for root, patterns in ((bundle, _BUNDLE_PATTERNS), (data, _DATA_PATTERNS)):
+    for root, patterns in ((bundle, _BUNDLE_PATTERNS), *((store, _DATA_PATTERNS) for store in stores)):
         for pattern in patterns if root else ():
             found, more = walker.find(root, pattern)
             if more:
-                place = "program" if root == bundle else "data"
+                place = "program" if root == bundle else "shared" if root.startswith(_SHARED) else "data"
                 notes.append(f"The app's {place} folder has more '{pattern}' files than the phone lists.")
             for path in found:
                 add(path)
@@ -209,9 +273,11 @@ def chosen(walker: Walker, paths: list[str], skipped: list[dict[str, str]]) -> I
         size = walker.file_size(path)
         reason = size if isinstance(size, str) else None
         if isinstance(size, int):
-            limit = MAX_DATABASE_FILE_BYTES if is_database(path) else MAX_FILE_BYTES
+            limit = limit_of(walker, path)
             if size > limit:
                 reason = f"larger than {limit >> 20} MB"
+            elif path == walker.program:
+                size = 0
             elif count >= MAX_FILES:
                 reason = f"more than {MAX_FILES} files"
             elif total + size > MAX_TOTAL_BYTES:

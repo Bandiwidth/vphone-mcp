@@ -19,8 +19,11 @@ from vphone_mcp.machines import Config
 from vphone_mcp.server import INSTRUCTIONS
 
 READ_TOOLS = {
+    "vphone_app_observe",
+    "vphone_explore_report",
     "vphone_app_audit",
     "vphone_app_collect",
+    "vphone_program_search",
     "vphone_app_foreground",
     "vphone_app_info",
     "vphone_apps_list",
@@ -56,6 +59,7 @@ NOTES_TOOLS = {
     "vphone_traffic_import",
 }
 CHANGE_TOOLS = {
+    "vphone_app_step",
     "vphone_app_install",
     "vphone_app_launch",
     "vphone_app_terminate",
@@ -88,7 +92,15 @@ DESTROY_TOOLS = {
     "vphone_snapshot_delete",
     "vphone_snapshot_revert",
 }
-SECRET_TOOLS = {"vphone_clipboard_read", "vphone_keychain_list", "vphone_keychain_value"}
+SECRET_TOOLS = {
+    "vphone_clipboard_read",
+    "vphone_keychain_list",
+    "vphone_keychain_value",
+    "vphone_traffic_export",
+}
+
+# These contact other computers than the phone.
+CONTACT_TOOLS = {"vphone_library_check", "vphone_server_check"}
 
 
 def with_server(args: list[str], check, env: dict[str, str] | None = None) -> None:
@@ -105,7 +117,8 @@ def with_server(args: list[str], check, env: dict[str, str] | None = None) -> No
 def test_demo_server(tmp_path: Path):
     async def check(session: ClientSession) -> None:
         listed = (await session.list_tools()).tools
-        assert {t.name for t in listed} == READ_TOOLS | NOTES_TOOLS | CHANGE_TOOLS | DESTROY_TOOLS | SECRET_TOOLS
+        others = CHANGE_TOOLS | DESTROY_TOOLS | SECRET_TOOLS | CONTACT_TOOLS
+        assert {t.name for t in listed} == READ_TOOLS | NOTES_TOOLS | others
         assert {t.name for t in listed if t.annotations.readOnlyHint} == READ_TOOLS
         assert {t.name for t in listed if t.annotations.destructiveHint} == DESTROY_TOOLS
         assert all(t.description for t in listed)
@@ -152,9 +165,12 @@ REQUIRED = {
     "file": "note.txt",
     "from_x": 1,
     "from_y": 1,
+    "hosts": ["api.example.com"],
     "name": "clean",
     "path": "/var/tmp/a",
     "screenshot_id": "0123abcd",
+    "observation_id": "0123abcd",
+    "expected_text": "Editor",
     "seconds": 60,
     "source": "/var/tmp/a",
     "text": "a",
@@ -191,7 +207,7 @@ def test_an_app_can_be_audited_and_reported(tmp_path: Path):
     async def check(session: ClientSession) -> None:
         for machine in ("demo-phone", "demo-windows-phone"):
             call = functools.partial(call_on, session, machine, bundle_id="com.example.demonotes")
-            assert (await call("app_collect"))["saved_files"] == 10
+            assert (await call("app_collect"))["saved_files"] == 15
             await call_on(session, machine, "logs_capture", seconds=0.1)
             leads = (await call("app_audit"))["leads"]
             lead = next(row["id"] for row in leads if "database" in row["title"])
@@ -241,6 +257,24 @@ def test_traffic_can_be_recorded_audited_and_reported(tmp_path: Path):
     with_server(args, check)
 
 
+def test_servers_and_libraries_can_be_checked_and_reported(tmp_path: Path):
+    async def check(session: ClientSession) -> None:
+        for machine in ("demo-phone", "demo-windows-phone"):
+            call = functools.partial(call_on, session, machine, bundle_id="com.example.demonotes")
+            await call("app_collect")
+            await call("app_audit")
+            found = await call("server_check", hosts=["www.example.com", "auth.example.com"])
+            assert [row["state"] for row in found["servers"]] == ["checked", "checked"]
+            assert (await call("library_check"))["leads"]
+            for file in (await call("report_write"))["files"].values():
+                text = Path(file["path"]).read_text(encoding="utf-8")
+                assert "The server still accepts TLS 1.0 or 1.1" in text
+                assert "A library has publicly known weaknesses" in text and "not-a-real" not in text
+
+    args = ["-m", "vphone_mcp.fake.demo", "--data", str(tmp_path), "--allow-everything"]
+    with_server(args, check)
+
+
 def test_an_app_can_be_installed_driven_and_removed(tmp_path: Path):
     async def check(session: ClientSession) -> None:
         for machine in ("demo-phone", "demo-windows-phone"):
@@ -248,6 +282,14 @@ def test_an_app_can_be_installed_driven_and_removed(tmp_path: Path):
             assert (await call("app_install", file="hello.ipa"))["bundle_id"] == "com.example.hello"
             await call("app_launch", bundle_id="com.example.hello")
             assert (await call("app_foreground"))["bundle_id"] == "com.example.hello"
+            app = {"bundle_id": "com.example.hello"}
+            observed = await call("app_observe", **app)
+            assert observed["status"] == "observed"
+            step = await call(
+                "app_step", **app, observation_id=observed["observation_id"], x=100, y=200, expected_text="Editor"
+            )
+            assert step["outcome"] == "sent_unverified"
+            assert (await call("explore_report", **app))["unverified_steps"] == 1
             tapped = await call("ui_tap", text="New note")
             assert tapped["tapped"]
             # Every action shows the screen afterwards, and the next touch uses that picture.
@@ -324,6 +366,13 @@ def test_machines_can_be_made_used_and_deleted(tmp_path: Path):
         {"VPHONE_MCP_ALLOW_DESTRUCTIVE": "true"},
         {"VPHONE_MCP_ALLOW_SECRETS": "all"},
         {"VPHONE_MCP_ALLOW_SECRETS": "on"},
+        {"VPHONE_MCP_ALLOW_LIBRARY_CHECK": "yes"},
+        {"VPHONE_MCP_CHECK_HOSTS": "*"},
+        {"VPHONE_MCP_CHECK_HOSTS": "*.com"},
+        {"VPHONE_MCP_CHECK_HOSTS": "api.example.com, 10.0.0.1"},
+        {"VPHONE_MCP_CHECK_HOSTS": "api.example.com:8443"},
+        {"VPHONE_MCP_CHECK_HOSTS": "https://api.example.com"},
+        {"VPHONE_MCP_CHECK_HOSTS": "localhost"},
     ],
 )
 def test_unclear_permission_settings_stop_the_server(env: dict[str, str]):
@@ -339,7 +388,9 @@ def test_real_server_starts_without_a_phone(tmp_path: Path):
         assert status["allowed_machines"] == ["mine", "windows"]
         permissions = status["permissions"]
         assert (permissions["change"], permissions["destroy"]) == (True, False)
-        assert permissions["secrets"] == {"clipboard": True, "keychain-list": False, "keychain-value": False}
+        others = dict.fromkeys(("keychain-list", "keychain-value", "traffic-export"), False)
+        assert permissions["secrets"] == {"clipboard": True} | others
+        assert permissions["check_hosts"] == [] and permissions["library_check"] is False
         assert status["read_only"] is False
         assert status["programs"]["vphone_cli"] is None
         assert status["programs"]["vphone_windows"] == str(tmp_path / "no-such-app")

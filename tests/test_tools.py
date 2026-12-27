@@ -7,6 +7,7 @@ import pytest
 
 from vphone_mcp.errors import PhoneError
 from vphone_mcp.fake.guest import DEMO_CRASH, DEMO_DATA, FakeGuest
+from vphone_mcp.support import MAC_ONLY
 from vphone_mcp.tools import MAX_READ_BYTES, MAX_REPLY_CHARS, Tools
 
 on_mac = pytest.mark.parametrize("platform", ["mac"], indirect=True)
@@ -25,7 +26,7 @@ def test_machine_status(tools: Tools, library: Path, platform: str):
         "missing_compared_with_pinned": [],
         "new_compared_with_pinned": [],
     }
-    assert status["unsupported_tools"] == ([] if platform == "mac" else ["capture_start", "capture_stop"])
+    assert status["unsupported_tools"] == ([] if platform == "mac" else sorted(MAC_ONLY))
     assert ("beta, untested on a real Mac" in status["support"]) == (platform == "mac")
     assert "health" not in status
     assert status["device"]["ios_version"] == "27.0.1"
@@ -35,12 +36,7 @@ def test_machine_status(tools: Tools, library: Path, platform: str):
 @on_windows
 def test_windows_screenshot_is_named_when_unsupported(tools: Tools, guest: FakeGuest):
     del guest.catalog["ui.ocr"], guest.catalog["screen.screenshot"]
-    assert tools.machine_status("alpha")["unsupported_tools"] == [
-        "capture_start",
-        "capture_stop",
-        "screen_text (ocr)",
-        "screenshot",
-    ]
+    assert tools.machine_status("alpha")["unsupported_tools"] == sorted(MAC_ONLY | {"screen_text (ocr)", "screenshot"})
 
 
 @on_mac

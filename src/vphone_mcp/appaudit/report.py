@@ -32,14 +32,26 @@ _STATE = {
 }
 _NOT_DESCRIBED = "Not described."
 _SCOPE = (
-    "The automatic checks read files, settings and log lines. They do not run the app, and they do not look at the "
-    "app's program code or its network traffic. A check without a result does not prove that the app is safe."
+    "The automatic checks read files, settings, log lines and the text in the app's program. They do not run the app, "
+    "and they do not look at the program's code or its network traffic. A check without a result does not prove that "
+    "the app is safe."
 )
 _SCOPE_WITH_TRAFFIC = (
-    "The automatic checks read files, settings, log lines and recorded network traffic. They do not look at the app's "
-    "program code. Requests were only recorded, never changed or repeated. A check without a result does not prove "
-    "that the app is safe."
+    "The automatic checks read files, settings, log lines, the text in the app's program and recorded network traffic. "
+    "They do not look at the program's code. Requests were only recorded, never changed or repeated. A check without a "
+    "result does not prove that the app is safe."
 )
+_SCOPE_SERVERS = (
+    "The servers below were also asked directly, from the computer that ran this check, for their TLS versions and for "
+    "settings they publish. Nothing else was sent to them."
+)
+_SERVER_STATE = {
+    "checked": "Checked",
+    "not_trusted": "Certificate not trusted",
+    "private_address": "Not contacted, address is not public",
+    "server_unreachable": "Not reached",
+}
+_LIBRARY = ("name", "version", "kind")
 _MAX_ENDPOINTS = 200
 
 
@@ -70,6 +82,8 @@ def build(
     app: dict[str, Any],
     audit: dict[str, Any] | None,
     traffic: dict[str, Any] | None = None,
+    servers: dict[str, Any] | None = None,
+    weaknesses: dict[str, Any] | None = None,
     findings: list[dict[str, Any]],
     leads: list[dict[str, Any]],
     controls: list[dict[str, Any]],
@@ -91,6 +105,8 @@ def build(
         "app": app,
         "audit": audit or {},
         "traffic": traffic or {},
+        "servers": servers or {},
+        "weaknesses": weaknesses or {},
         "findings": _by_severity(shown),
         "leads": [] if confirmed_only else _by_severity(leads),
         "left_out": {"unconfirmed": len(unconfirmed), "leads": len(leads)} if confirmed_only else None,
@@ -146,6 +162,8 @@ def _blocks(report: dict[str, Any]) -> list[tuple[str, Any]]:
                         ("Files saved", _time(app.get("time"))),
                         ("Last checked", _time(audit.get("time"))),
                         ("Traffic checked", _time(report["traffic"].get("time"))),
+                        ("Servers checked", _time(report["servers"].get("time"))),
+                        ("Libraries looked up", _time(report["weaknesses"].get("time"))),
                         ("Phone", _phone(app)),
                         ("Jailbreak", _jailbreak(app)),
                         ("Runs in", app.get("runs_in")),
@@ -186,6 +204,8 @@ def _blocks(report: dict[str, Any]) -> list[tuple[str, Any]]:
             )
         )
     out.append(("fixed", _SCOPE_WITH_TRAFFIC if report["traffic"] else _SCOPE))
+    if report["servers"]:
+        out.append(("fixed", _SCOPE_SERVERS))
 
     if report["comparison"]:
         out += _comparison_blocks(report["comparison"])
@@ -202,15 +222,103 @@ def _blocks(report: dict[str, Any]) -> list[tuple[str, Any]]:
             for row in report["leads"]
         ]
         out.append(("table", (["Severity", "Result", "File or request", "ID"], rows)))
+    out += _program_blocks(audit)
     out += _traffic_blocks(report["traffic"])
+    out += _server_blocks(report["servers"])
     out += _coverage_blocks(report)
-    libraries = [row for row in audit.get("libraries", []) if isinstance(row, dict)]
-    if libraries:
-        out.append(("h2", "Libraries in the app"))
-        out.append(("fixed", "Taken from the app's files. They were not compared with a list of known weaknesses."))
-        rows = [[("code", row.get(name)) for name in ("name", "version", "kind")] for row in libraries]
-        out.append(("table", (["Name", "Version", "Kind"], rows)))
+    out += _library_blocks(audit, report["weaknesses"])
     return out
+
+
+def _server_blocks(servers: dict[str, Any]) -> list[tuple[str, Any]]:
+    if not servers:
+        return []
+    rows = []
+    for row in servers["servers"]:
+        tls = row.get("tls") if isinstance(row.get("tls"), dict) else {}
+        state = str(row.get("state"))
+        rows.append(
+            [
+                ("code", row.get("host")),
+                ("text", _SERVER_STATE.get(state, "Not checked")),
+                ("text", tls.get("version")),
+                ("text", str(tls.get("accepts_old_versions") or "").capitalize()),
+                ("text", tls.get("certificate_ends")),
+            ]
+        )
+    header = ["Host", "State", "TLS", "Accepts TLS 1.0 or 1.1", "Certificate ends"]
+    return [("h2", "The app's servers"), ("table", (header, rows))]
+
+
+def _library_blocks(audit: dict[str, Any], weaknesses: dict[str, Any]) -> list[tuple[str, Any]]:
+    libraries = [row for row in audit.get("libraries", []) if isinstance(row, dict)]
+    if not libraries:
+        return []
+    known = {
+        tuple(row.get(name) for name in _LIBRARY): row["known"]
+        for row in weaknesses.get("libraries", [])
+        if isinstance(row.get("known"), list)
+    }
+
+    def looked_up(row: dict[str, Any]) -> str:
+        found = known.get(tuple(row.get(name) for name in _LIBRARY))
+        return "Not checked" if found is None else ", ".join(map(str, found[:20])) or "None listed"
+
+    if known:
+        about = (
+            "Taken from the app's files. Some were compared with the OSV list of known weaknesses. That list does not "
+            "cover CocoaPods, and a library without an entry can still have weaknesses."
+        )
+    else:
+        about = "Taken from the app's files. They were not compared with a list of known weaknesses."
+    rows = [[*(("code", row.get(name)) for name in _LIBRARY), ("text", looked_up(row))] for row in libraries]
+    header = ["Name", "Version", "Kind", "Known weaknesses"]
+    return [("h2", "Libraries in the app"), ("fixed", about), ("table", (header, rows))]
+
+
+def _program_blocks(audit: dict[str, Any]) -> list[tuple[str, Any]]:
+    program = audit.get("program") if isinstance(audit.get("program"), dict) else {}
+    profile = audit.get("profile") if isinstance(audit.get("profile"), dict) else {}
+    keychain = [row for row in audit.get("keychain") or [] if isinstance(row, dict)]
+    out: list[tuple[str, Any]] = []
+    if program:
+        out += [("h2", "The app's program"), ("table", (["", ""], _facts(_program_rows(program), "code")))]
+        if program.get("state") == "encrypted":
+            out.append(
+                (
+                    "fixed",
+                    "The program is encrypted, as in apps from the App Store. Its text could not be read, so nothing "
+                    "is known about it.",
+                )
+            )
+        else:
+            out.append(("fixed", "This comes from names and text in the program. It does not show what the app does."))
+    if profile:
+        rows = [(name, profile.get(key)) for name, key in _PROFILE_ROWS]
+        out += [("h3", "Signing profile"), ("table", (["", ""], _facts(rows, "code")))]
+    if keychain:
+        rows = [[("code", row.get(name)) for name in ("group", "class", "lock", "items")] for row in keychain]
+        out += [("h3", "Keychain items"), ("table", (["Group", "Class", "Readable", "Items"], rows))]
+    return out
+
+
+_PROFILE_ROWS = (("Kind", "kind"), ("Name", "name"), ("Team", "team"), ("Expires", "expires"), ("Devices", "devices"))
+
+
+def _program_rows(program: dict[str, Any]) -> list[tuple[str, Any]]:
+    def listed(name: str) -> str:
+        values = program.get(name)
+        return ", ".join(map(str, values[:20])) if isinstance(values, list) else ""
+
+    return [
+        ("State", program.get("state")),
+        ("Architecture", program.get("architecture")),
+        ("Oldest iOS", program.get("minimum_ios")),
+        ("Built with SDK", program.get("sdk")),
+        ("Names that fit a jailbreak check", listed("jailbreak_marks") or "None seen"),
+        ("Names of analysis tools", listed("analysis_tool_marks") or "None seen"),
+        ("Names of protection products", listed("protection_marks") or "None seen"),
+    ]
 
 
 def _traffic_blocks(traffic: dict[str, Any]) -> list[tuple[str, Any]]:
@@ -249,6 +357,21 @@ def _traffic_blocks(traffic: dict[str, Any]) -> list[tuple[str, Any]]:
             for row in traffic["graphql"]
         ]
         out += [("h3", "GraphQL operations"), ("table", (["Name", "Kind", "Calls", "Depth"], rows))]
+    trackers = [row for row in traffic.get("trackers") or [] if isinstance(row, dict)]
+    if trackers:
+        rows = [
+            [
+                ("code", row.get("host")),
+                ("text", row.get("service")),
+                ("text", str(row.get("requests"))),
+                ("text", {True: "Yes", False: "No"}.get(row.get("declared"), "Not compared")),
+            ]
+            for row in trackers
+        ]
+        out += [
+            ("h3", "Known tracking and analytics services"),
+            ("table", (["Host", "Service", "Requests", "In a privacy file"], rows)),
+        ]
     if traffic["documents"]:
         out.append(("fixed", "Descriptions of the API in OpenAPI form, without values, are in the session folder:"))
         out.append(("table", (["File"], [[("code", name)] for name in traffic["documents"]])))
@@ -347,6 +470,11 @@ def _coverage_blocks(report: dict[str, Any]) -> list[tuple[str, Any]]:
         not_checked = [text for text in not_checked if not text.startswith("Network traffic")] + traffic["not_checked"]
         if not report["audit"]:
             not_checked.insert(0, "The app's files, settings and log lines")
+    for name, text in (
+        ("servers", "The app's servers, such as the TLS versions they accept: server_check was not used"),
+        ("weaknesses", "Known weaknesses of the libraries: library_check was not used"),
+    ):
+        not_checked += report[name]["not_checked"] if report[name] else [text]
     if not_checked:
         out += [("h3", "Not checked"), ("list", not_checked)]
     return out

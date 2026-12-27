@@ -363,8 +363,8 @@ def test_several_matches_are_listed_and_not_tapped(control: Control, guest: Fake
     assert [touch["x"] for touch in guest.touches] == [1.0, 1.0]
 
 
-@pytest.mark.parametrize("answer", ["not_found", "timeout", "operation_failed", None])
-def test_a_missing_second_match_may_be_reported_in_any_way(control: Control, guest: FakeGuest, answer: str | None):
+@pytest.mark.parametrize("answer", ["not_found", None])
+def test_an_explicitly_missing_second_match_allows_a_tap(control: Control, guest: FakeGuest, answer: str | None):
     def wait(params):
         if params["index"] == 0:
             return FakeGuest._ui_wait(guest, params)
@@ -433,10 +433,11 @@ def test_an_unverified_app_in_front_is_not_given_as_a_fact(tools: Tools, control
 
 
 @pytest.mark.parametrize("name", CHANGES)
-def test_no_action_depends_on_the_app_in_front(control: Control, guest: FakeGuest, name: str):
+def test_device_actions_can_run_without_verified_foreground(control: Control, guest: FakeGuest, name: str):
     guest.starting = True
     CHANGES[name](control, "alpha")
-    assert "apps.foreground" not in [r.get("method") for r in guest.requests]
+    if name not in {"screen_tap", "screen_swipe"}:
+        assert "apps.foreground" not in [r.get("method") for r in guest.requests]
 
 
 def test_a_real_failure_while_looking_stops_the_tap(control: Control, guest: FakeGuest):

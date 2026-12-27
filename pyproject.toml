@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vphone-mcp"
-version = "0.7.0"
+version = "0.8.0a1"
 description = "MCP server for vphone virtual iPhones, read-only by default"
 readme = "README.md"
 requires-python = ">=3.10"

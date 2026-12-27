@@ -22,6 +22,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable
+from contextlib import AbstractContextManager
 from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime, timezone
 from pathlib import Path
@@ -93,10 +94,14 @@ class Store:
     def _open_file(self, machine: str) -> Path:
         return self.folder / f"{machine}.json"
 
+    def _record_lock(self, machine: str) -> AbstractContextManager[None]:
+        return locked(self.folder / f"{machine}.record.lock", "Another process is updating the capture record.")
+
     def load(self, machine: str) -> Capture | None:
         path = self._open_file(machine)
         try:
-            return self._read(path, machine)
+            with self._record_lock(machine):
+                return self._read(path, machine)
         except FileNotFoundError:
             return None
         except (OSError, ValueError, TypeError):
@@ -120,11 +125,12 @@ class Store:
         first = self._write(self.folder_of(capture) / "first.json", capture)
         target = self._open_file(capture.machine)
         try:
-            if os.name == "nt":
-                os.rename(first, target)
-            else:
-                os.link(first, target)
-                first.unlink()
+            with self._record_lock(capture.machine):
+                if os.name == "nt":
+                    os.rename(first, target)
+                else:
+                    os.link(first, target)
+                    first.unlink()
         except FileExistsError:
             shutil.rmtree(self.folder_of(capture), ignore_errors=True)
             raise PhoneError("capture_open", "A capture of this phone is already open.") from None
@@ -138,14 +144,19 @@ class Store:
         return path
 
     def save(self, capture: Capture) -> None:
+        with self._record_lock(capture.machine):
+            self._save(capture)
+
+    def _save(self, capture: Capture) -> None:
         try:
             _replace(self._write(self.folder_of(capture) / "next.json", capture), self._open_file(capture.machine))
         except OSError as error:
             raise PhoneError("save_failed", f"The capture's record cannot be written: {error.strerror}") from None
 
     def close(self, capture: Capture) -> None:
-        self.save(capture)
-        _replace(self._open_file(capture.machine), self.folder_of(capture) / "capture.json")
+        with self._record_lock(capture.machine):
+            self._save(capture)
+            _replace(self._open_file(capture.machine), self.folder_of(capture) / "capture.json")
 
     def last(self, machine: str) -> Capture | None:
         """The newest capture that is over."""

@@ -138,9 +138,7 @@ def connection_owner(connection: socket.socket) -> int | None:
     from ctypes import wintypes
 
     class Row(ctypes.Structure):
-        _fields_ = [
-            (name, wintypes.DWORD) for name in ("state", "local", "local_port", "remote", "remote_port", "pid")
-        ]
+        _fields_ = [(name, wintypes.DWORD) for name in ("state", "local", "local_port", "remote", "remote_port", "pid")]
 
     client, server = connection.getsockname(), connection.getpeername()
     table_of_connections = 4
@@ -231,9 +229,7 @@ def inspect_process(pid: int) -> Process | None:
         theirs, mine = user_of(process), user_of(kernel.GetCurrentProcess())
         if theirs is None or mine is None:
             return None
-        same = security.EqualSid(
-            ctypes.c_void_p.from_buffer(theirs).value, ctypes.c_void_p.from_buffer(mine).value
-        )
+        same = security.EqualSid(ctypes.c_void_p.from_buffer(theirs).value, ctypes.c_void_p.from_buffer(mine).value)
     finally:
         kernel.CloseHandle(process)
     ticks = (started.dwHighDateTime << 32 | started.dwLowDateTime) + _FILETIME_TO_TICKS

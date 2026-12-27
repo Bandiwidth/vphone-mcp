@@ -21,6 +21,7 @@ from .driver import PATIENCE
 from .errors import PhoneError
 from .guest_path import UPLOAD_FOLDER, check_writable_path
 from .inbox import Inbox, check_bundle_id, inspect_app
+from .keychain import lock_of
 from .machines import Machines
 from .permissions import CHANGE, CLIPBOARD, DESTROY, KEYCHAIN_LIST, KEYCHAIN_VALUE
 from .phone import Phone, outcome_unknown
@@ -43,7 +44,7 @@ _KEY = re.compile(r"(?:[a-z]{2,10}\+){0,3}[a-z0-9_-]{1,20}")
 _LOGGED_KEYS = frozenset(
     {"return", "enter", "tab", "escape", "space", "up", "down", "left", "right", "home", "end", "delete", "backspace"}
 )
-# On the probe for a second match, these mean trouble. Any other refusal means there is no such match.
+# Explicit guest availability errors keep their original meaning.
 _REAL_FAILURES = frozenset({"phone_unavailable", "phone_permission", "phone_busy"})
 # The probe asks the phone not to wait. A refusal after this many seconds can mean that it was too slow to look.
 _PROMPT = 5.0
@@ -209,19 +210,22 @@ class Control:
                     "The phone was too slow to say which elements fit, so nothing was tapped.",
                     hint="Try again when it answers faster. If screen_text shows only one that fits, give index 0.",
                 ) from None
-            if error.code.startswith("phone_") and error.code not in _REAL_FAILURES:
-                if index or error.code in ("phone_not_found", "phone_timeout"):
-                    return None
+            if error.code == "phone_not_found":
+                return None
             raise
-        return result.get("element") if result.get("found") is True else None
+        if result.get("found") is False:
+            return None
+        element = result.get("element")
+        if result.get("found") is not True or not isinstance(element, dict) or not element:
+            raise PhoneError("bad_reply", "The guest did not confirm whether a matching element exists.")
+        return element
 
     def _require_only_match(self, phone: Phone, chosen: dict[str, Any], first: Any) -> None:
         # vphone itself would silently tap the first of several matches.
         found = [first]
         while len(found) < _MAX_CANDIDATES:
             element = self._probe(phone, chosen, len(found))
-            # Two equal answers are one element, or two in the same place, where the choice makes no difference.
-            if element is None or element == found[-1]:
+            if element is None:
                 break
             found.append(element)
         if len(found) > 1:
@@ -567,7 +571,7 @@ class Control:
             result = phone.act("keychain.list", {"class": kind}, timeout=120)
         rows = [row for row in page_rows(result, "items") if isinstance(row, dict)]
         fields = ("class", "account", "service", "server", "accessGroup", "valueEncoding")
-        shown = fit([redact(pick(row, fields)) for row in rows[offset : offset + limit]])
+        shown = fit([redact(pick(row, fields) | {"lock": lock_of(row)}) for row in rows[offset : offset + limit]])
         end = offset + len(shown)
         return {
             "machine": machine,

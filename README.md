@@ -2,9 +2,9 @@
 
 An MCP server that lets Cursor look at a virtual iPhone and, if you allow it, use it: its screen, apps, files, logs and crash reports. It can check an app for known weaknesses, on a Mac also record its web traffic, and write a report. It can also start, stop and make phones, and on a Mac take and restore snapshots. The phone can run in [vphone](https://github.com/Lakr233/vphone-cli) on a Mac or in [vphone-windows](https://github.com/atomsprout/vphone-windows) on this PC.
 
-- **Read-only until you change its settings.** Tools that start, stop, make, tap, install, change, record traffic, delete or read secrets are off. Each kind is turned on by itself, and no tool or prompt can turn one on. It cannot run commands on a phone.
+- **Read-only until you change its settings.** Tools that start, stop, make, tap, install, change, record traffic, delete, read secrets or contact servers are off. Each kind is turned on by itself, and no tool or prompt can turn one on. It cannot run commands on a phone.
 - **Pinned** to vphone 3.4.6 (commit `97ab315`) on a Mac, and to vphone-windows 0.6.0 with its vphoned 2.20.0 (commit `a7a0bf3`). Each phone's own method list decides what works on it.
-- **Local.** It runs over stdio and needs no account. It opens no network port, except on 127.0.0.1 while it records traffic.
+- **Local.** It runs over stdio and needs no account. It opens no network port, except on 127.0.0.1 while it records traffic. It contacts no server on the internet, unless you turn on the [two checks that do](#check-servers-and-libraries).
 - **Mac: beta, untested on a real Mac.** Every Mac part has only met the fake phones and fake programs in this repository. The server says so too, in `vphone_server_status` and `vphone_machines_list`.
 - **Windows: tried on one real phone**, on 26 December 2026. [What was tried where](#what-was-tried-where) lists the tools.
 
@@ -38,6 +38,7 @@ To try the tools that change things, turn on `vphone-demo-control` instead. It a
 - "Make demo-new-phone with iOS 26.1, take a snapshot called clean, then revert to it."
 - "Record the traffic of demo-phone, stop, then audit com.example.demonotes with the hosts *.example.com."
 - "Import traffic.har for demo-windows-phone and audit com.example.demonotes with the hosts *.example.com."
+- "Audit com.example.demonotes on demo-phone, check the servers www.example.com and auth.example.com, look up its libraries and write a report." These servers are invented too; nothing is sent.
 
 Nothing is downloaded: small stand-ins take the place of vphone's programs, and a fake phone does not really go back to a snapshot. The fake phones forget everything when the server restarts. Files the server saves go to `demo-data/`, which git ignores. Delete that folder at any time.
 
@@ -83,10 +84,13 @@ These are always on.
 
 These tools are always on too. They work the same way for both kinds of phone. Only the first one contacts a phone, and it only reads. The others work with the session folder, even when the phone is off.
 
+**Where this is proven:** the checks were tested on Windows and Linux, with fake phones and made-up files of both kinds of phone. **On a Mac they are beta:** the same code, but not yet tried on a real Mac. The same goes for the checks of traffic, servers and libraries below.
+
 | Tool | What it does |
 | --- | --- |
-| `vphone_app_collect` | Saves an app's settings, privacy manifests, text files and databases: at most 150 files and 200 MB |
+| `vphone_app_collect` | Saves an app's program, signing profile, settings, privacy manifests, cookie files, text files and databases, also from folders it shares with other apps: at most 150 files and 200 MB, plus 200 MB for the program |
 | `vphone_app_audit` | Checks the saved files, and log lines captured from the app. Its results are called leads |
+| `vphone_program_search` | Finds text in the saved program, with likely secrets hidden |
 | `vphone_database_read` | Shows the tables of a saved SQLite database, or runs one `SELECT` on it |
 | `vphone_audit_status` | Findings and what they lack, open leads, and the state of the 24 OWASP MASVS controls |
 | `vphone_audits_list` | Audits in this and earlier sessions |
@@ -96,9 +100,13 @@ These tools are always on too. They work the same way for both kinds of phone. O
 
 The last three write notes and reports to the session folder, so they are not marked read-only, and Cursor may ask before it runs them. To check an app's traffic too, see [Record and audit traffic](#record-and-audit-traffic).
 
-**The checks cover** App Transport Security, URL schemes, file sharing, the minimum iOS version, entitlements, privacy manifests, secrets and tokens in the app and its data, cloud services it names, weak ciphers in scripts, secrets in databases and logs, and the libraries it contains.
+**The checks cover** App Transport Security, URL schemes, file sharing, the minimum iOS version, entitlements, privacy manifests, secrets and tokens in the app and its data, cloud services it names, weak ciphers in scripts, secrets in databases, cookie files, packed settings and logs, and the libraries it contains. In the program they look at names and text: test tools, marks of a jailbreak check, build folders, old hash functions, addresses, and settings of web views.
 
-**They do not cover** the app's program code, the keychain, folders shared between apps, or known weaknesses in its libraries. The report says so.
+**An encrypted program cannot be read.** Apps from the App Store are encrypted. The audit, the search and the report then say so, and this server does not try to get around it.
+
+**Keychain items** are only counted by their lock class, and only if you allow `keychain-list`. Names and values are not part of the audit.
+
+**They do not cover** what the program's code does, the programs of libraries and extensions inside the app, or values in the keychain. The report says so.
 
 **A lead is not a finding.** Someone has to check it. A finding starts as a hypothesis, and can only be confirmed with a lead or a saved file as evidence. An audit without leads never marks a control as passed, and a finding that is missing in a later audit is called *not seen again*, not *fixed*.
 
@@ -113,13 +121,18 @@ After a restart the server starts a new session. To go on with an older audit, n
 | `vphone_capture_start`, `vphone_capture_stop` | Record the traffic of all apps on the phone. Off until you allow changes | Yes | *Not supported* |
 | `vphone_capture_status` | Whether a capture runs, and whether the last one put the phone back | Yes | Says that it is not supported |
 | `vphone_traffic_import` | Copies a HAR file, or a recording from another session, from the inbox folder into this session | Yes | Yes |
-| `vphone_traffic_list` | The recorded hosts, requests or endpoints | Yes | Yes |
+| `vphone_traffic_list` | The recorded hosts, requests or endpoints. Filters them, and searches headers and bodies | Yes | Yes |
 | `vphone_traffic_read` | One request and its answer, with secrets hidden | Yes | Yes |
 | `vphone_traffic_audit` | Checks the traffic of the hosts you name. Its leads go into the app's audit, findings and report | Yes | Yes |
+| `vphone_traffic_export` | Saves the traffic of the hosts you name as a HAR file for other programs. Off until you allow `traffic-export` | Yes | Yes |
 
 **It only records.** No tool changes, repeats or invents a request.
 
-**The checks cover** missing encryption, passwords and tokens in addresses, sign-in without PKCE and other weak sign-in settings, the contents and lifetime of web tokens, cookie settings, security headers, cross-site access, error details and personal data in answers, and GraphQL. For each host the audit also writes an OpenAPI file with the shape of the requests, without their values.
+**A search never finds a secret.** Likely secrets are hidden before the search, so that it cannot be used to guess one.
+
+**An exported HAR file holds real passwords, tokens and personal data. Nothing in it is hidden.** Anyone who has the file can use them until they expire. It stays in the session folder and is never shown to the model by this server. Do not send it to anyone or upload it to a website, and delete it when you are done.
+
+**The checks cover** missing encryption, passwords and tokens in addresses, sign-in without PKCE and other weak sign-in settings, the contents and lifetime of web tokens, cookie settings, security headers, cross-site access, error details and personal data in answers, cloud storage that answers without a sign-in, and GraphQL. They also name known tracking services, device IDs and precise locations, and compare them with the privacy files that `vphone_app_audit` read. And they look for tokens from the app's saved files that the traffic uses. For each host the audit also writes an OpenAPI file with the shape of the requests, without their values.
 
 **A blocked host was not checked.** If an app refuses the capture's certificate, most likely because it pins the server's own, the host is shown as *blocked*, and the report says so. This server does not try to get around it.
 
@@ -152,7 +165,25 @@ Good to know:
 - At most 256 KB of each body are kept, no images, audio or video, and 300 MB for each capture.
 - On Windows, vphone-windows has no way to send a phone's traffic through a proxy.
 
-**Not included, on purpose:** sending anything to a server, such as repeating a request, trying another user's account or testing its TLS versions; guesses about rate limits; a list of tracking companies; and decoding protobuf.
+**Not included:** repeating a request, trying another user's account, guesses about rate limits, and decoding protobuf. The list of tracking services is short and made by hand, so an unknown one is not named.
+
+## Check servers and libraries
+
+These two tools contact other computers by themselves, so each is off until you turn it on. They work the same way on a Mac and on Windows, and need no phone, only an audit in the session. A Mac is beta here, too.
+
+| Tool | Setting | What it sends, and to whom |
+| --- | --- | --- |
+| `vphone_server_check` | `VPHONE_MCP_CHECK_HOSTS` names the servers | A few connections to each server you ask for: TLS handshakes, and requests for the file for universal links and the published sign-in settings |
+| `vphone_library_check` | `VPHONE_MCP_ALLOW_LIBRARY_CHECK=on` | Names and versions of the app's npm packages, to `api.osv.dev`, a public list run by Google. Names of private packages are sent, too |
+
+- **Only servers you may test.** Name them exactly, such as `api.example.com`, or as `*.example.com`. If one host in a call is not allowed, none is contacted.
+- **Only public addresses, only HTTPS on port 443.** A name that leads into a private network is refused, so an internal test server cannot be checked. A proxy in the system's settings is not used.
+- Redirects and addresses in an answer are never followed. Nobody signs in, and no cookie or token is sent.
+- The connections come from the computer that runs this server, not from the phone. A server can answer it differently. A virus scanner or company network that opens HTTPS changes what is seen.
+- If this computer cannot make a TLS 1.0 or 1.1 connection itself, the result is *not known*, never *no*.
+- iOS gets the file for universal links through Apple, which can still hold an older version.
+- **CocoaPods are not checked.** OSV does not cover them, and most libraries of iOS apps are CocoaPods or frameworks. The reply and the report list them as not checked.
+- The version of an npm package is the oldest one the app's `package.json` accepts. The app may hold a newer one.
 
 ## Tools that are off until you allow them
 
@@ -202,16 +233,34 @@ The tools for the screen, and those that open or close an app or a URL, attach a
 | `vphone_clipboard_read` | `clipboard` | Saves the clipboard's text to a file |
 | `vphone_keychain_list` | `keychain-list` | Shows the model the accounts and services in the keychain, without values |
 | `vphone_keychain_value` | `keychain-value` | Saves one keychain value to a file |
+| `vphone_traffic_export` | `traffic-export` | Saves recorded traffic with all its secrets as a HAR file. See [Record and audit traffic](#record-and-audit-traffic) |
+
+With `keychain-list`, `vphone_app_collect` also counts the app's keychain items.
+
+**Contacting servers**, each with a setting of its own: `vphone_server_check` and `vphone_library_check`. See [Check servers and libraries](#check-servers-and-libraries).
 
 To turn some on, add the settings to the server's `env` in `mcp.json`, then restart the server in Cursor's MCP settings:
 
 ```json
 "VPHONE_MCP_ALLOW_CHANGES": "on",
 "VPHONE_MCP_ALLOW_DESTRUCTIVE": "off",
-"VPHONE_MCP_ALLOW_SECRETS": "clipboard"
+"VPHONE_MCP_ALLOW_SECRETS": "clipboard",
+"VPHONE_MCP_CHECK_HOSTS": "api.example.com",
+"VPHONE_MCP_ALLOW_LIBRARY_CHECK": "off"
 ```
 
 On a Mac they go into the `env ...` part of the SSH command, before the path to Python: `env VPHONE_MCP_ALLOW_CHANGES=on VPHONE_MCP_ALLOWED_MACHINES=...`.
+
+### Browse an installed iOS app
+
+1. Use `vphone_apps_list` to find the app and `vphone_app_launch` to open it.
+2. Use `vphone_app_observe` with the exact bundle ID. The result includes the screenshot, visible accessibility labels and host OCR when available.
+3. Use `vphone_app_step` with the observation ID and image coordinates. Supply `swipe_to` for a swipe. Supply `expected_text` to verify that a specific label appeared. For an unfamiliar route, omit that field and inspect the reported transition.
+4. Reuse the observation returned by a step or call `vphone_app_observe` again. Use `vphone_explore_report` to review recorded steps from this session or a previous session.
+
+App steps require `VPHONE_MCP_ALLOW_CHANGES=on`. Each observation is single-use. The server rechecks app identity and screenshot contents before input. Animated screens and overlays can require a fresh observation. A step can report a visual transition without verifying the intended outcome. Reports cover observed paths and keep raw screenshots in the session folder. These three tools have run against both fake drivers and still need a live run on each host.
+
+With an already running phone and the same environment used to configure MCP, run `python scripts/verify_ios_navigation.py my-phone --probe-only` to check identity and readiness. For the live smoke test, enable changes and run without `--probe-only` while Settings opens on its main English-language screen. It looks for a unique General label, taps it and verifies About in the new screen. Results include a session ID and the step's evidence path.
 
 ### Use an app by its screenshots
 
@@ -266,7 +315,7 @@ Only below `/var/mobile`, `/var/tmp` and `/tmp`, never keychain or keybag files,
 
 ### Audit log
 
-Every action, and every use of a secret, is written to `audit.jsonl` in the sessions folder: one line before it is sent and one with the outcome. For a creation the outcome is `started`; how it ended is in its folder below `jobs`. The end of a capture has its own line, also when it ended by itself. If the first line cannot be written, nothing is sent. Refused confirmations are logged too. The log keeps app IDs and file paths. It leaves out typed text and its length, element names, positions, single-letter keys, account names, secret values and everything in a URL after the site. The file grows without limit and is an ordinary file, so any program of yours can change it.
+Every action, every use of a secret, and every server contacted by a check is written to `audit.jsonl` in the sessions folder: one line before it is sent and one with the outcome. For a creation the outcome is `started`; how it ended is in its folder below `jobs`. The end of a capture has its own line, also when it ended by itself. If the first line cannot be written, nothing is sent. Refused confirmations are logged too. The log keeps app IDs and file paths. It leaves out typed text and its length, element names, positions, single-letter keys, account names, secret values and everything in a URL after the site. The file grows without limit and is an ordinary file, so any program of yours can change it.
 
 ### When the phone is slow
 
@@ -406,7 +455,9 @@ Add this to `%USERPROFILE%\.cursor\mcp.json`. Replace `MAC_USER` and `MACHINE_NA
 | `VPHONE_MCP_WINDOWS_APP` | Folder of vphone-windows, if it is not in the usual place | `%LOCALAPPDATA%\Programs\vphone-windows` |
 | `VPHONE_MCP_ALLOW_CHANGES` | `on` turns on the tools that change a phone or record its traffic, and those that start, stop and make one | `off` |
 | `VPHONE_MCP_ALLOW_DESTRUCTIVE` | `on` turns on deleting files, apps, snapshots and machines, and reverting | `off` |
-| `VPHONE_MCP_ALLOW_SECRETS` | Any of `clipboard`, `keychain-list`, `keychain-value`, separated by commas | Empty: none |
+| `VPHONE_MCP_ALLOW_SECRETS` | Any of `clipboard`, `keychain-list`, `keychain-value`, `traffic-export`, separated by commas | Empty: none |
+| `VPHONE_MCP_CHECK_HOSTS` | Servers that `vphone_server_check` may contact, separated by commas, such as `api.example.com` or `*.example.com`. No addresses, ports or `*.com` | Empty: none |
+| `VPHONE_MCP_ALLOW_LIBRARY_CHECK` | `on` lets `vphone_library_check` send library names to `api.osv.dev` | `off` |
 
 A value the server does not understand stops it at the start.
 
@@ -428,6 +479,8 @@ A value the server does not understand stops it at the start.
 - Files in the session folder are raw and can hold secrets. On the Mac only your user can read them. On Windows that depends on the Python version, so do not rely on it.
 - Keychain and keybag paths are refused by name. For reading, a symbolic link on the phone could still lead there.
 - Audits never quote a value that looks like a secret. They name the place. In databases, columns with telling names are read as empty, whatever the query does with them.
+- Everything in an app is treated as hostile: sizes and counts are limited, nothing from it is run, and no archive in it is opened.
+- Only one module, `online/web.py`, can open a connection to the internet. It checks each host and address again by itself.
 - A saved database is opened as a copy, and only reading is possible. Evidence is compared with its SHA-256 before it is used, so a changed file is noticed. Someone who can change the file can also change the index.
 - An app can plant links on the phone. The audit saves only ordinary files whose folders really lie in the app. An app that swaps a file at the right moment could still get around this.
 - In reports, text from apps, logs and the model stays text: it cannot add links, images, scripts or headings.
@@ -465,6 +518,16 @@ For audits:
 - Whether real log lines name the app's process the way the audit expects. If not, the report says that no log lines were captured from the app.
 - Whether a real phone lists the files of an app completely and fast enough. The vphone-windows emulator is slow.
 - How often a lead turns out to be nothing on real apps.
+- The program, signing profile and cookie file of a real app. The readers follow the published formats, but have only met files made for the tests.
+- Whether a real phone names the folders an app shares, and lets this server read them.
+- Whether vphoned 2.20.0 on Windows gives the lock class of keychain items. If not, the report says that they were not checked.
+- Everything in this section on a Mac, which is beta.
+
+For checking servers and libraries:
+
+- Any real server, and the real OSV list. The connection was tested with a real TLS server on 127.0.0.1, everything else with made-up answers.
+- Whether a server that still takes TLS 1.0 or 1.1 is recognized. No such server was at hand.
+- Anything on a Mac, which is beta.
 
 For starting, stopping, making, snapshots and deleting, on both kinds of computer:
 
@@ -513,9 +576,11 @@ Tools never open a connection themselves. They use `Phone` (`phone.py`), which u
 
 Whole machines are handled apart from that: `lifecycle.py` holds the tools, `backends.py` builds the command lines for each kind of computer, `jobs.py` follows the programs, and `system.py` starts them. `fake/programs.py` stands in for the real ones and refuses any argument they do not have.
 
-Audits are in `appaudit/`: `collect.py` chooses the files, `checks.py` checks them with the fixed wording in `rules.py`, `database.py` reads SQLite, `ledger.py` keeps findings, and `report.py` writes the reports.
+Audits are in `appaudit/`: `collect.py` chooses the files, `checks.py` checks them with the fixed wording in `rules.py`, `database.py` reads SQLite, `ledger.py` keeps findings, and `report.py` writes the reports. `program.py` reads the app's program, `package.py` its signing profile and file names, `stored.py` cookies, packed settings and lock classes, and `tokens.py` finds stored tokens to compare with the traffic.
 
-Traffic is in `traffic/`: `capture.py` holds the tools and the cleanup, `keeper.py` is the separate program that keeps one capture, and `recorder.py` runs inside mitmdump. `service.py` holds the tools that look at saved traffic, with `store.py` for the files, `clean.py` for hiding secrets, and `checks.py`, `schema.py` and `graphql.py` for the audit.
+Traffic is in `traffic/`: `capture.py` holds the tools and the cleanup, `keeper.py` is the separate program that keeps one capture, and `recorder.py` runs inside mitmdump. `service.py` holds the tools that look at saved traffic, with `store.py` for the files, `clean.py` for hiding secrets, and `checks.py`, `privacy.py`, `schema.py` and `graphql.py` for the audit. `har.py` writes the export.
+
+The checks that contact servers are in `online/`: `service.py` holds the two tools, `web.py` makes the connections, `servers.py` and `weaknesses.py` read the answers. `fake/online.py` stands in for the internet in the demo.
 
 Some tests need the real mitmproxy, in a virtual environment of its own. They connect only to 127.0.0.1 and are skipped unless `VPHONE_MCP_TEST_MITMDUMP` names its `mitmdump`.
 
@@ -527,7 +592,7 @@ To move to a newer vphone, replace `src/vphone_mcp/data/methods-<version>.tsv` w
 
 MIT, see `LICENSE`. The method lists in `src/vphone_mcp/data` come from vphone, MIT, Copyright (c) 2026 @Lakr233; see `LICENSE.vphone` there.
 
-The audit checks, the database reader, findings, coverage, comparison and reports in `src/vphone_mcp/appaudit`, and parts of the checks in `src/vphone_mcp/traffic`, were adapted once from [corellium-addons-mcp](https://github.com/Bandiwidth/corellium-addons-mcp), commit `b002cd34a1427d506e3e459f9b3687104258187e`, MIT, Copyright (c) 2026 Nexus; see `LICENSE.addons` in `appaudit`. vphone-mcp does not need or use that project. The titles of the controls come from [OWASP MASVS](https://mas.owasp.org/MASVS/) 2.1.0, licensed CC BY-SA 4.0.
+The audit checks, the database reader, findings, coverage, comparison and reports in `src/vphone_mcp/appaudit`, and parts of the checks in `src/vphone_mcp/traffic` and `src/vphone_mcp/online`, were adapted once from [corellium-addons-mcp](https://github.com/Bandiwidth/corellium-addons-mcp), commit `b002cd34a1427d506e3e459f9b3687104258187e`, MIT, Copyright (c) 2026 Nexus; see `LICENSE.addons` in `appaudit`. vphone-mcp does not need or use that project. The titles of the controls come from [OWASP MASVS](https://mas.owasp.org/MASVS/) 2.1.0, licensed CC BY-SA 4.0.
 
 mitmproxy is a separate program that you install yourself. It is MIT too, and no part of it is included here.
 

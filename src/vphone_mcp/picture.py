@@ -42,6 +42,8 @@ class Picture:
     scale: float | None = None
     id: str = field(default_factory=lambda: secrets.token_hex(4))
     taken: float = field(default_factory=time.monotonic)
+    foreground: tuple[str, int | None] | None = None
+    frame_digest: str | None = None
 
     def holds(self, x: float, y: float) -> bool:
         return 0 <= x < self.width and 0 <= y < self.height

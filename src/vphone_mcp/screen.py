@@ -6,6 +6,7 @@ says how far its interface is turned, and says the same again right before the t
 
 from __future__ import annotations
 
+import hashlib
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -49,6 +50,18 @@ def lock_state(phone: Phone) -> dict[str, bool] | None:
     return {k: lock[k] for k in ("locked", "screen_off")}
 
 
+def foreground_identity(phone: Phone) -> tuple[str, int | None] | None:
+    try:
+        front = phone.call("apps.foreground")
+    except PhoneError:
+        return None
+    bundle = front.get("bundle_id")
+    pid = front.get("pid")
+    if front.get("verified") is True and isinstance(bundle, str) and bundle:
+        return bundle, pid if type(pid) is int and pid > 0 else None
+    return None
+
+
 def _asleep(state: dict[str, bool], message: str) -> PhoneError:
     code, what = ("screen_off", "The screen is off.") if state["screen_off"] else ("screen_locked", "It is locked.")
     return PhoneError(
@@ -89,10 +102,13 @@ class Screens:
     def __init__(self, session: Session) -> None:
         self._session = session
 
-    def take(self, phone: Phone, *, full: bool = False, grid: bool = False) -> tuple[dict[str, Any], Shown | None]:
+    def take(
+        self, phone: Phone, *, full: bool = False, grid: bool = False, bundle_id: str | None = None
+    ) -> tuple[dict[str, Any], Shown | None]:
         """Save a new screenshot, and return what is known about it with the image for the model."""
         changes = phone.changes
         before = self._turned(phone)
+        foreground = foreground_identity(phone)
         path = self._session.new_file(phone.name, "screenshots", f"screen{phone.driver.image_suffix}")
         capture = phone.screenshot(path)
         artifact = self._session.record(path, machine=phone.name, tool="screenshot", source="screen")
@@ -102,10 +118,25 @@ class Screens:
         meta: dict[str, Any] = {"machine": phone.name}
         state = lock_state(phone)
         reason = self._unfit(before, self._turned(phone), size, shown, state)
+        after = foreground_identity(phone)
+        if foreground != after:
+            reason = "The foreground app changed during capture. Take a new screenshot."
+        if bundle_id and (not after or after[0] != bundle_id):
+            reason = "The requested app was not verified in the foreground."
+        elif bundle_id and not state:
+            reason = "The guest did not verify the screen lock state."
         if not reason and shown and size and isinstance(before, int):
             scale = details.get("coordinate_scale", details.get("point_scale"))
             usable = type(scale) in (int, float) and scale > 0
-            picture = Picture(shown.width, shown.height, size, before, scale if usable else None)
+            picture = Picture(
+                shown.width,
+                shown.height,
+                size,
+                before,
+                scale if usable else None,
+                foreground=after,
+                frame_digest=artifact["sha256"] if bundle_id else None,
+            )
             if phone.remember(picture, changes):
                 meta |= {"screenshot_id": picture.id, "good_for_seconds": round(FRESH_SECONDS)}
             else:
@@ -113,6 +144,8 @@ class Screens:
         if reason:
             phone.remember(None, changes)
             meta["not_for_touches"] = reason
+        if after:
+            meta["foreground_bundle"] = after[0]
         if shown:
             meta |= {"width": shown.width, "height": shown.height}
         meta["attached"] = "none" if shown is None else "changed copy" if shown.changed else "original"
@@ -183,6 +216,7 @@ class Screens:
         try:
             phone.screenshot(path)
             size = size_of(path)
+            frame = hashlib.sha256(path.read_bytes()).hexdigest() if picture.frame_digest else None
         finally:
             path.unlink(missing_ok=True)
         if self._turned(phone) != picture.degrees or size != picture.full:
@@ -198,6 +232,15 @@ class Screens:
             )
         if any(state.values()):
             raise _asleep(state, "Nothing was touched.")
+        current = foreground_identity(phone)
+        if current != picture.foreground:
+            raise PhoneError(
+                "screen_changed",
+                "The foreground app changed or could not be reverified. Nothing was touched.",
+                hint=_TAKE_NEW,
+            )
+        if picture.frame_digest and frame != picture.frame_digest:
+            raise PhoneError("screen_changed", "The screen contents changed. Nothing was touched.", hint=_TAKE_NEW)
 
     def after(self, phone: Phone) -> tuple[dict[str, Any], Shown | None]:
         """A new screenshot after an action. It never fails, because the action itself is already done."""

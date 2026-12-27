@@ -300,9 +300,11 @@ def test_a_dark_screen_is_named_as_the_reason(tools: Tools, control: Control, bl
     for call in (
         lambda: control.ui_tap("alpha", "New note", None, "control", "exact", None),
         lambda: control.ui_tap_point("alpha", 10, 10, "tap", 1),
-        lambda: tools.screen_text("alpha", "tree", 100, True, False)
-        if blind.overrides.update({"ui.tree": refuse(NO_SCENE)}) is None
-        else None,
+        lambda: (
+            tools.screen_text("alpha", "tree", 100, True, False)
+            if blind.overrides.update({"ui.tree": refuse(NO_SCENE)}) is None
+            else None
+        ),
     ):
         error = fails("screen_off", call)
         assert "screen_unlock" in error.hint and "about a minute" in error.hint

@@ -19,7 +19,7 @@ from . import PINNED_VPHONE_VERSION, PINNED_WINDOWS_VPHONED_VERSION, __version__
 from .errors import PhoneError
 
 FORMAT = "vphone-mcp-session/1"
-KINDS = frozenset({"screenshots", "files", "logs", "secrets", "audits", "reports", "traffic"})
+KINDS = frozenset({"screenshots", "files", "logs", "secrets", "audits", "reports", "traffic", "navigation"})
 _ID = re.compile(r"\d{8}T\d{6}Z-[0-9a-f]{6}")
 
 

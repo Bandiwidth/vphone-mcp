@@ -9,20 +9,22 @@ import dataclasses
 import re
 import time
 from collections.abc import Iterator
+from email.utils import parsedate_to_datetime
 from typing import Any
 from urllib.parse import parse_qsl, unquote, urlsplit
 
-from ..appaudit.checks import _JWT, _PERSONAL, _SECRETS, check_token, leaves, quote, read_token
+from ..appaudit.checks import _JWT, _PERSONAL, _SECRETS, SESSION_COOKIE, check_token, leaves, quote, read_token
 from ..redact import MARK, is_sensitive_key
 from . import graphql, schema
-from .clean import cookie_name, is_secret_name
+from .clean import _SECRET_HEADER, cookie_name, is_secret_name
 from .store import Body, Exchange, Message
 
 Hit = tuple[str, str, str, str]
 
 _MAX_TOKENS = 20
+_LONG_LIFE = 90 * 86400
+_FIREBASE = (".firebaseio.com", ".firebasedatabase.app")
 _NO_SECRET = re.compile(r"page|cursor|csrf|xsrf|next|continu|token_?type|expires", re.IGNORECASE)
-_SESSION_COOKIE = re.compile(r"sess|auth|token|jwt|login|remember|\bsid\b|user", re.IGNORECASE)
 _TRACE = re.compile(
     r"Traceback \(most recent call last\)|\bat [\w.$<>]{3,200}\([\w.]{1,100}\.(?:java|kt|scala):\d+\)"
     r"|\bat [^\n]{1,200}\.(?:js|ts):\d+:\d+\)?|\bin [^\n]{1,200}\.(?:cs|vb):line \d+|\.php(?:\(\d+\)|:\d+| on line \d+)"
@@ -147,12 +149,28 @@ def _sign_in(exchange: Exchange) -> Iterator[tuple[str, str, str]]:
         name, _, rest = value.partition(";")
         flags = {part.partition("=")[0].strip().lower() for part in rest.split(";")}
         shown = quote(cookie_name(name))
-        if not _SESSION_COOKIE.search(shown):
+        if not SESSION_COOKIE.search(shown):
             continue
         if "secure" not in flags:
             yield "COOKIE-NO-SECURE", "answer, header Set-Cookie", shown
         if "httponly" not in flags:
             yield "COOKIE-NO-HTTPONLY", "answer, header Set-Cookie", shown
+        options = {k.strip().lower(): v.strip() for k, _, v in (part.partition("=") for part in rest.split(";"))}
+        same = options.get("samesite", "").lower()
+        if not same or same == "none" and "secure" not in flags:
+            yield "COOKIE-NO-SAMESITE", "answer, header Set-Cookie", f"{shown}, SameSite {same or 'not there'}"
+        if (life := _life(options, now)) > _LONG_LIFE:
+            yield "COOKIE-LONG-LIFE", "answer, header Set-Cookie", f"{shown}, about {life / 86400:.0f} days"
+
+
+def _life(options: dict[str, str], now: float) -> float:
+    """Seconds until a cookie ends. Max-Age counts more than Expires."""
+    if re.fullmatch(r"-?\d{1,12}", options.get("max-age", "")):
+        return float(options["max-age"])
+    try:
+        return parsedate_to_datetime(options.get("expires", "")).timestamp() - now
+    except (ValueError, TypeError, IndexError, OverflowError, OSError):
+        return 0.0
 
 
 def _oauth(exchange: Exchange) -> Iterator[tuple[str, str, str]]:
@@ -174,10 +192,10 @@ def _oauth(exchange: Exchange) -> Iterator[tuple[str, str, str]]:
     if "grant_type" in form and form.get("client_secret"):
         yield "OAUTH-CLIENT-SECRET", "sent, body, client_secret", MARK
     if exchange.url.path.endswith(("/.well-known/openid-configuration", "/.well-known/oauth-authorization-server")):
-        yield from _server_options(exchange.response.body.json)
+        yield from server_options(exchange.response.body.json)
 
 
-def _server_options(options: Any) -> Iterator[tuple[str, str, str]]:
+def server_options(options: Any) -> Iterator[tuple[str, str, str]]:
     if not isinstance(options, dict):
         return
 
@@ -217,6 +235,18 @@ def _answer(exchange: Exchange) -> Iterator[tuple[str, str, str]]:
         if pattern.search(text) and rule != "SECRET-GOOGLE-API-KEY":
             yield "NET-KEY-IN-RESPONSE", "answer, body", MARK
             break
+    if exchange.succeeded and not signed_in and not _is_signed(exchange):
+        data = response.body.json
+        fire = exchange.host.endswith(_FIREBASE) and exchange.url.path.endswith(".json")
+        store = (
+            exchange.host == "firestore.googleapis.com"
+            and isinstance(data, dict)
+            and {"documents", "fields"} & set(data)
+        )
+        if data and (fire or store):
+            yield "CLOUD-OPEN-DATABASE", "answer, body", "data without a sign-in"
+        if "<ListBucketResult" in text[:5000] or "<EnumerationResults" in text[:5000]:
+            yield "CLOUD-OPEN-LISTING", "answer, body", "a list of files without a sign-in"
     if response.body.json is not None and exchange.succeeded:
         names = {name for name in _filled(response.body.json) if _INNER_FIELD.search(name)}
         for name in sorted(names)[:10]:
@@ -225,6 +255,29 @@ def _answer(exchange: Exchange) -> Iterator[tuple[str, str, str]]:
             yield "API-PERSONAL-NO-AUTH", f"answer, body, {quote(re.sub(r'[0-9]+', 'N', path))}", MARK
     if signed_in and exchange.succeeded and re.search(r"/\d{1,12}(?=/|$)", exchange.url.path):
         yield "API-NUMBERED-OBJECTS", "address, path", quote(schema.normalize_path(exchange.url.path))
+
+
+def _is_signed(exchange: Exchange) -> bool:
+    """Whether the address itself carries a token or a signature."""
+    names = {name.lower() for name, _ in parse_qsl(exchange.url.query)}
+    return bool(names & {"auth", "access_token", "sig", "signature", "x-amz-signature", "x-goog-signature"})
+
+
+def sent_secrets(exchange: Exchange) -> Iterator[tuple[str, str]]:
+    """Values that sign a request in, with where they stood. Only for comparing, never to show."""
+    for name, value in exchange.request.headers:
+        if name.lower() == "cookie":
+            for part in value.split(";"):
+                first, _, rest = part.partition("=")
+                yield rest.strip(), f"cookie {quote(cookie_name(first.strip() + '='))}"
+        elif _SECRET_HEADER.search(name):
+            scheme, _, rest = value.strip().partition(" ")
+            yield (rest.strip() if rest else scheme), f"header {quote(name)}"
+    fields = [(name, value, "address") for name, value in parse_qsl(exchange.url.query)]
+    fields += [(name, value, "body") for name, value in _form(exchange.request).items()]
+    for name, value, where in fields:
+        if is_secret_name(name, in_url=True):
+            yield value, f"{where}, {quote(name)}"
 
 
 def _signs_in(exchange: Exchange) -> bool:

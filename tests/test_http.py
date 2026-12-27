@@ -281,9 +281,7 @@ def test_nothing_is_sent_to_an_unchecked_program(make_driver, guest: FakeHttpGue
     received = []
     client, server = socket.socketpair()
     with server:
-        driver = make_driver(
-            identify=check(folder, running, image="python.exe"), connect=lambda *_: client
-        )
+        driver = make_driver(identify=check(folder, running, image="python.exe"), connect=lambda *_: client)
         fails("wrong_phone", driver.ping)
         received.append(server.recv(100))
     assert received == [b""]

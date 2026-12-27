@@ -28,10 +28,11 @@ from .guest_path import check_guest_path
 from .machines import ENV_ALLOWED, ENV_WINDOWS, Machines
 from .permissions import ACTION_METHODS, Permissions
 from .phone import READ_ONLY_METHODS, Phone
+from .picture import Shown
 from .redact import MARK, redact, redact_text
 from .screen import Screens, clear_errors, lacks_positions, lock_state, no_positions
 from .session import Session
-from .support import platforms
+from .support import MAC_ONLY, platforms
 
 MAX_REPLY_CHARS = 60_000
 MAX_READ_BYTES = 16 << 20
@@ -317,6 +318,8 @@ class Tools:
             "pinned_version": phone.driver.pinned_version,
             "matches_pinned_version": None if version is None else version == phone.driver.pinned_version,
         }
+        platform_limits = MAC_ONLY if machine in self.machines.windows else frozenset()
+        status["unsupported_tools"] = sorted(set(phone.driver.lacks) | platform_limits)
         try:
             unwell = phone.ping()
         except PhoneError as error:
@@ -338,7 +341,7 @@ class Tools:
                 "new_compared_with_pinned": sorted(live - known),
             }
             status["unsupported_tools"] = sorted(
-                {tool for tool, methods in needs.items() if not set(methods) <= live} | set(phone.driver.lacks)
+                {tool for tool, methods in needs.items() if not set(methods) <= live} | set(status["unsupported_tools"])
             )
         try:
             info = phone.call("device.info")
@@ -445,15 +448,27 @@ class Tools:
     def _recognized(self, phone: Phone) -> dict[str, Any]:
         """Text with its place in a new screenshot, read on this computer. Otherwise the phone's own, if it can."""
         meta, shown = self.screens.take(phone)
-        try:
-            lines = self._read_image(Path(meta["artifact"]["path"])) if shown else None
-        except PhoneError:
-            lines = None
-        if lines is None or shown is None:
+        rows = self.recognize_capture(meta, shown)
+        if rows is None:
             result = phone.call("ui.ocr")
             extra = pick(result, ("count", "engine")) | {"note": "Read by the phone. Its positions fit no screenshot."}
             return self._screen_rows(phone.name, "ocr", extra, page_rows(result, "blocks"))
-        rows = [
+        names = ("screenshot_id", "not_for_touches", "screen", "artifact")
+        note = "x and y are the middle of each text, for screen_tap with this screenshot_id. Small text can be missed."
+        extra = pick(meta, names) | {"count": len(rows), "engine": "this computer", "note": note}
+        return self._screen_rows(phone.name, "ocr", extra, rows)
+
+    def recognize_capture(self, meta: dict[str, Any], shown: Shown | None) -> list[dict[str, Any]] | None:
+        """Host OCR tied to these screenshot pixels."""
+        if shown is None:
+            return None
+        try:
+            lines = self._read_image(Path(meta["artifact"]["path"]))
+        except PhoneError:
+            return None
+        if lines is None:
+            return None
+        return [
             {
                 "text": line["text"],
                 "x": round((line["x"] + line["width"] / 2) * shown.width),
@@ -463,10 +478,6 @@ class Tools:
             }
             for line in lines
         ]
-        names = ("screenshot_id", "not_for_touches", "screen", "artifact")
-        note = "x and y are the middle of each text, for screen_tap with this screenshot_id. Small text can be missed."
-        extra = pick(meta, names) | {"count": len(rows), "engine": "this computer", "note": note}
-        return self._screen_rows(phone.name, "ocr", extra, rows)
 
     def screen_element(self, machine: str, screenshot_id: str, x: float, y: float) -> dict[str, Any]:
         """What the phone's accessibility names at a place in a screenshot."""
@@ -513,6 +524,7 @@ class Tools:
             "machine": machine,
             "waited_for": "gone" if gone else "shown",
             "happened": result.get("disappeared" if gone else "found") is True,
+            "source": "guest_ui",
         }
         if not reply["happened"] and (state := lock_state(phone)) and any(state.values()):
             reply["screen"] = state
@@ -539,11 +551,14 @@ class Tools:
             if happened or time.monotonic() >= until:
                 break
             time.sleep(min(_POLL_SECONDS, max(0.0, until - time.monotonic())))
-        note = "This phone gives no verified positions, so things outside the visible part count as shown, too."
+        note = "The guest tree gives no verified positions. The result describes tree membership."
         reply = {
             "machine": phone.name,
             "waited_for": "gone" if gone else "shown",
             "happened": happened,
+            "source": "unpositioned_tree",
+            "visibility_verified": False,
+            "present_in_tree": True if found else False if complete else None,
             "note": note,
         }
         if gone and found is None and not complete:

@@ -7,6 +7,7 @@ import json
 import os
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -25,7 +26,7 @@ from vphone_mcp.session import Session
 from vphone_mcp.socket_driver import VphoneSocketDriver
 from vphone_mcp.tools import Tools
 from vphone_mcp.traffic import keeper as keeper_module
-from vphone_mcp.traffic.capture import Captures, Store, fingerprint, is_ours
+from vphone_mcp.traffic.capture import Capture, Captures, Store, fingerprint, is_ours
 
 MODES = {
     "nat": {"mode": "nat"},
@@ -477,7 +478,7 @@ def test_the_phone_is_put_back_even_if_nothing_can_be_written(nat: Setup, monkey
     def full(*_):
         raise PhoneError("save_failed", "No space left on device")
 
-    monkeypatch.setattr(Store, "save", full)
+    monkeypatch.setattr(Store, "_write", staticmethod(full))
     monkeypatch.setattr(
         nat.control.audit, "_write", lambda entry: (_ for _ in ()).throw(PhoneError("audit_failed", ""))
     )
@@ -614,6 +615,36 @@ def test_a_damaged_record_changes_nothing(nat: Setup):
 
 
 # MARK: Parts
+
+
+def test_capture_record_can_be_read_while_the_keeper_updates_it(tmp_path: Path):
+    store = Store(tmp_path)
+    capture = Capture("20261227T010203Z-abcdef", "fixture", "session", "flows.jsonl", 0, 1, {"mode": "nat"})
+    store.create(capture)
+    start = threading.Barrier(4)
+
+    def update():
+        start.wait()
+        for index in range(100):
+            capture.notes = [str(index)]
+            store.save(capture)
+        store.close(capture)
+
+    def inspect_record():
+        start.wait()
+        for _ in range(200):
+            observed = store.load(capture.machine)
+            if observed is None:
+                break
+            assert observed.id == capture.id
+            assert observed.before == {"mode": "nat"}
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        jobs = [pool.submit(update), *(pool.submit(inspect_record) for _ in range(3))]
+        for job in jobs:
+            job.result(timeout=20)
+    assert store.load(capture.machine) is None
+    assert store.last(capture.machine).notes == ["99"]
 
 
 def test_fingerprint():

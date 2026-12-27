@@ -8,18 +8,22 @@ import posixpath
 import re
 import secrets
 from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 from .. import __version__
+from ..audit import AuditLog
 from ..documents import read_document, read_plist
 from ..errors import PhoneError
 from ..guest_path import check_guest_path
 from ..inbox import check_bundle_id
+from ..permissions import KEYCHAIN_LIST
+from ..phone import Phone
 from ..redact import redact, redact_text
 from ..session import Session
-from ..tools import Tools, fit
-from . import checks, collect, database, report
+from ..tools import Tools, fit, page_rows
+from . import checks, collect, database, package, program, report, stored, tokens
 from .ledger import COVERAGE, STATUSES, TEXT_FIELDS, Ledger, compare, leads_of, missing_fields, now
 from .rules import CONTROLS, RULES, SEVERITIES
 
@@ -36,6 +40,10 @@ _CHECKED = {
     "data_files": ("MASVS-STORAGE-1", "MASVS-AUTH-1"),
     "databases": ("MASVS-STORAGE-1",),
     "log_lines": ("MASVS-STORAGE-2",),
+    "program": ("MASVS-STORAGE-1", "MASVS-CRYPTO-1", "MASVS-NETWORK-1", "MASVS-PLATFORM-2", "MASVS-RESILIENCE-1"),
+    "package": ("MASVS-RESILIENCE-2", "MASVS-RESILIENCE-3", "MASVS-RESILIENCE-4"),
+    "web_session_files": ("MASVS-STORAGE-1", "MASVS-AUTH-1"),
+    "keychain_items": ("MASVS-STORAGE-1",),
 }
 _CVSS = re.compile(r"CVSS:(?:3\.[01]|4\.0)(?:/[A-Z]{1,3}:[A-Za-z]{1,5}){6,40}")
 
@@ -82,16 +90,17 @@ class Leads:
 
 
 class Audits:
-    def __init__(self, tools: Tools) -> None:
+    def __init__(self, tools: Tools, audit: AuditLog | None = None) -> None:
         self.tools = tools
         self.machines = tools.machines
+        self.audit = audit or AuditLog(tools.session.root / "audit.jsonl", tools.session.id)
 
     def session(self, machine: str, session_id: str | None) -> Session:
         self.machines.require_allowed(machine)
         current = self.tools.session
         return current if session_id in (None, current.id) else Session.open(current.root, session_id)
 
-    def _ledger(self, machine: str, bundle_id: str, session_id: str | None) -> Ledger:
+    def ledger(self, machine: str, bundle_id: str, session_id: str | None) -> Ledger:
         session = self.session(machine, session_id)
         ledger = Ledger(session, machine, check_bundle_id(bundle_id))
         if not ledger.exists:
@@ -111,6 +120,8 @@ class Audits:
         if info.get("bundle_id") != bundle_id:
             raise PhoneError("bad_reply", "The phone answered about another app.")
         bundle, data, notes = collect.app_folders(info)
+        groups, group_notes = collect.shared_folders(info)
+        notes += group_notes
         try:
             device = phone.call("device.info")
         except PhoneError as error:
@@ -123,13 +134,19 @@ class Audits:
         saved_info.write_text(json.dumps(info, ensure_ascii=False, indent=1), encoding="utf-8", errors="replace")
         session.record(saved_info, machine=machine, tool="app_collect", source=f"apps.info {bundle_id}")
 
-        walker = collect.Walker(phone, [path for path in (bundle, data) if path])
-        paths, more_notes = collect.candidates(walker, bundle, data)
+        stores = [path for path in (data, *(row["path"] for row in groups)) if path]
+        walker = collect.Walker(phone, [*([bundle] if bundle else []), *stores])
+        names: list[str] = []
+        if bundle:
+            walker.program = collect.program_path(walker, bundle, info)
+            names, name_notes = collect.names_inside(walker, bundle)
+            notes += name_notes
+        paths, more_notes = collect.candidates(walker, bundle, stores)
         skipped: list[dict[str, str]] = []
         saved: list[Row] = []
         failures = 0
         for path, _size in collect.chosen(walker, paths, skipped):
-            limit = collect.MAX_DATABASE_FILE_BYTES if collect.is_database(path) else collect.MAX_FILE_BYTES
+            limit = collect.limit_of(walker, path)
             wanted = [path]
             # Newest changes of a database can still be in this file next to it.
             if collect.is_database(path) and isinstance(walker.file_size(path + "-wal"), int):
@@ -156,6 +173,11 @@ class Audits:
             "version": str(info.get("version") or ""),
             "bundle_path": bundle,
             "data_path": data,
+            "program_path": walker.program,
+            "encrypted": info.get("encrypted") if isinstance(info.get("encrypted"), bool) else None,
+            "shared_folders": groups,
+            "names": names,
+            "keychain": self._keychain(phone, info, notes),
             "runs_in": "vphone-windows" if machine in self.machines.windows else "vphone",
             "phone": {k: device[k] for k in ("model", "ios_version", "ios_build", "jailbreak") if k in device},
             "privacy_manifest": None if top is None else "PrivacyInfo.xcprivacy" in top,
@@ -172,7 +194,8 @@ class Audits:
             "machine": machine,
             "bundle_id": bundle_id,
             "session": session.id,
-            "app": {k: app[k] for k in ("name", "version", "bundle_path", "data_path")},
+            "app": {k: app[k] for k in ("name", "version", "bundle_path", "data_path", "program_path")},
+            "shared_folders": app["shared_folders"],
             "saved_files": len(saved),
             "saved_bytes": sum(row["size"] for row in saved),
             "files": kept,
@@ -183,10 +206,28 @@ class Audits:
             "next": "app_audit checks these files. To include log lines, use the app and logs_capture before that.",
         }
 
+    def _keychain(self, phone: Phone, info: Row, notes: list[str]) -> list[Row] | None:
+        """The lock classes of the app's keychain items, only if the user allows the list. Never a name or a value."""
+        if not self.machines.permissions.allows(KEYCHAIN_LIST):
+            return None
+        groups = stored.own_groups(info.get("entitlements"))
+        if not groups:
+            notes.append("The phone does not tell the app's keychain groups, so its items are not known.")
+            return None
+        try:
+            with self.audit.action("app_collect", "secret", phone.name, bundle_id=info["bundle_id"]):
+                result = phone.act("keychain.list", timeout=120)
+        except PhoneError as error:
+            if error.code == "audit_failed":
+                raise
+            notes.append(f"Keychain items: {error.message}")
+            return None
+        return stored.keychain_rows(page_rows(result, "items"), groups)
+
     # MARK: Audit
 
     def app_audit(self, machine: str, bundle_id: str, session_id: str | None) -> Row:
-        ledger = self._ledger(machine, bundle_id, session_id)
+        ledger = self.ledger(machine, bundle_id, session_id)
         session, app = ledger.session, ledger.app
         if not app:
             raise PhoneError("nothing_collected", "The app's files are not saved yet.", hint="Call app_collect first.")
@@ -217,6 +258,14 @@ class Audits:
                 leads.add(checks.check_entitlements(values), "entitlements", row)
 
         look("entitlements", entitlements)
+        about: dict[str, Row] = {}
+        if app.get("names"):
+            counts["package"] += 1
+            leads.add(package.check_names(map(str, app["names"])), "package", None)
+        if isinstance(app.get("keychain"), list):
+            rows_of_keychain = [row for row in app["keychain"] if isinstance(row, dict)]
+            counts["keychain_items"] = sum(n for row in rows_of_keychain if isinstance(n := row.get("items"), int))
+            leads.add(stored.check_keychain(rows_of_keychain), "keychain", None)
 
         for source, label, in_app in _files_of(app, newest):
             row = newest[source]
@@ -228,6 +277,12 @@ class Audits:
                 if not in_app and _is_sqlite(path):
                     databases.append(self._check_database(session, newest, row, label, leads))
                     counts["databases"] += 1
+                    return
+                if source == app.get("program_path"):
+                    about["program"], hits = program.check(path)
+                    counts["program"] += 1
+                    leads.add(hits, label, row)
+                    leads.add(package.check_loaded(about["program"]["libraries_loaded"]), label, row)
                     return
                 if size > collect.MAX_FILE_BYTES:
                     raise PhoneError("file_too_large", "too large for the checks")
@@ -241,6 +296,16 @@ class Audits:
                     manifests.append({"file": label, **redact(checks.privacy_facts(manifest))})
                     leads.add(checks.check_privacy(manifest), label, row)
                     return
+                if in_app and inside == package.PROFILE:
+                    profile = package.read_profile(data)
+                    about["profile"] = package.profile_facts(profile)
+                    counts["package"] += 1
+                    leads.add(package.check_profile(profile), label, row)
+                    return
+                if not in_app and data[:4] == b"cook":
+                    counts["web_session_files"] += 1
+                    leads.add(stored.check_cookies(stored.read_cookies(data)), label, row)
+                    return
                 kind, value = read_document(data)
                 if in_app and posixpath.basename(inside) == "Info.plist":
                     if kind != "plist" or not isinstance(value, dict):
@@ -252,13 +317,14 @@ class Audits:
                         process = str(value.get("CFBundleExecutable") or process)
                     counts["settings"] += 1
                     leads.add(checks.check_settings(value), label, row)
+                    leads.add(package.check_asked_schemes(value), label, row)
                 if in_app and posixpath.basename(inside) == "Podfile.lock" and kind == "text":
                     for pod in checks.pods(value):
                         add_library(pod)
                     return
                 if in_app and posixpath.basename(inside) == "package.json" and isinstance(value, dict):
-                    for package in checks.npm_packages(value):
-                        add_library(package)
+                    for wanted in checks.npm_packages(value):
+                        add_library(wanted)
                 if kind == "binary":
                     return
                 counts["app_files" if in_app else "data_files"] += 1
@@ -267,6 +333,11 @@ class Audits:
                     leads.add(checks.check_text(value, in_app=in_app, script=script), label, row)
                 else:
                     leads.add(checks.check_values(value, in_app=in_app), label, row)
+                    for outer, inner in stored.unpack(value):
+                        found = checks.check_values(inner, in_app=in_app)
+                        leads.add(
+                            ((rule, checks.quote(f"{outer} > {at}"), text) for rule, at, text in found), label, row
+                        )
 
             look(label, check)
 
@@ -278,7 +349,7 @@ class Audits:
 
         order = {name: index for index, name in enumerate(SEVERITIES)}
         rows = redact(sorted(leads.rows.values(), key=lambda row: (order[row["severity"]], row["rule"], row["file"])))
-        not_checked = self._not_checked(app, counts, problems, leads.left_out)
+        not_checked = self._not_checked(app, about, counts, problems, leads.left_out)
         audit = {
             "server_version": __version__,
             "app_version": app.get("version"),
@@ -286,6 +357,9 @@ class Audits:
             "libraries": sorted(libraries.values(), key=lambda row: (row["kind"], row["name"].casefold())),
             "privacy_manifests": manifests,
             "databases": databases,
+            "program": about.get("program"),
+            "profile": about.get("profile"),
+            "keychain": app.get("keychain"),
             "checked": counts,
             "controls_checked": sorted({c for name, n in counts.items() if n for c in _CHECKED[name]}),
             "not_checked": not_checked,
@@ -310,6 +384,10 @@ class Audits:
             "libraries_total": len(libraries),
             "privacy_manifests": fit(audit["privacy_manifests"], 6000),
             "databases": fit(audit["databases"], 8000),
+            "program": audit["program"]
+            and {name: value[:40] if isinstance(value, list) else value for name, value in audit["program"].items()},
+            "profile": audit["profile"],
+            "keychain": fit(audit["keychain"] or [], 4000),
             "checked": counts,
             "not_checked": not_checked[:50],
             "note": "These are leads, not findings. Check each one, then record what matters with finding_record. "
@@ -357,18 +435,35 @@ class Audits:
         leads.add(hits(), "system log", row)
 
     @staticmethod
-    def _not_checked(app: Row, counts: dict[str, int], problems: list[str], left_out: int) -> list[str]:
-        out = [
-            "The app's program code",
-            "Network traffic: traffic_audit checks it",
-            "Folders the app shares with other apps",
-            "Keychain items",
-        ]
+    def _not_checked(
+        app: Row, about: dict[str, Row], counts: dict[str, int], problems: list[str], left_out: int
+    ) -> list[str]:
+        out = ["Network traffic: traffic_audit checks it"]
+        if (about.get("program") or {}).get("state") == "readable":
+            out.append("What the app's program does: only its text and the names it uses were read, not its code")
+        elif about.get("program") or app.get("encrypted"):
+            out.append(
+                "The app's program: it is encrypted, as in apps from the App Store, so its text and code cannot be read"
+            )
+        else:
+            out.append("The app's program: not saved or not readable")
+        inside = [str(name) for name in app.get("names") or []]
+        if others := sum(name.startswith(("Frameworks/", "PlugIns/")) and name.count("/") == 1 for name in inside):
+            out.append(f"The programs of {others} libraries and extensions in the app: only their names were looked at")
+        if not app.get("shared_folders"):
+            out.append("Folders the app shares with other apps: the phone named none")
+        if app.get("keychain") is None:
+            out.append("Keychain items: their list is off in the settings, or the phone did not give it")
+        elif not counts["keychain_items"]:
+            out.append("Keychain items: the phone listed none with a lock class for this app")
+        if "profile" not in about:
+            out.append("Signing profile: none saved. Apps from the App Store have none")
         for name, text in (
             ("settings", "The app's settings (Info.plist): not saved or not readable"),
             ("entitlements", "Entitlements: the phone gave none"),
             ("databases", "Databases: none saved"),
             ("log_lines", "Log lines: none captured from this app"),
+            ("web_session_files", "Cookie files: none saved"),
         ):
             if not counts[name]:
                 out.append(text)
@@ -378,6 +473,63 @@ class Audits:
         if left_out:
             out.append(f"Results beyond the limit of {_MAX_LEADS}")
         return out + problems[:200]
+
+    def stored_tokens(self, ledger: Ledger) -> tuple[dict[str, tuple[str, str, Row]], list[str]]:
+        """Values in the app's saved files that could be tokens, each with where it is, and what could not be read."""
+        session = ledger.session
+        newest = {row["source"]: row for row in session.artifacts(ledger.machine)}
+        found: dict[str, tuple[str, str, Row]] = {}
+        problems = []
+        for source, label, in_app in _files_of(ledger.app, newest):
+            if in_app:
+                continue
+            row = newest[source]
+            try:
+                for place, value in self._values_of(session, newest, row):
+                    if len(found) >= tokens.MAX_VALUES:
+                        return found, [*problems, "Stored values beyond the limit of the comparison with the traffic"]
+                    found.setdefault(value, (label, place, row))
+            except PhoneError as error:
+                problems.append(f"{redact_text(label)}, for the comparison with the traffic: {error.message}")
+        return found, problems
+
+    def _values_of(self, session: Session, newest: dict[str, Row], row: Row) -> Iterator[tuple[str, str]]:
+        path = session.locate(row)
+        if _is_sqlite(path):
+            with self._opened(session, newest, row) as (connection, _):
+                yield from tokens.in_database(connection, database.overview(connection)["tables"])
+            return
+        if path.stat().st_size > collect.MAX_FILE_BYTES:
+            raise PhoneError("file_too_large", "too large for the checks")
+        data = path.read_bytes()
+        if data[:4] == b"cook":
+            yield from tokens.in_cookies(stored.read_cookies(data))
+            return
+        kind, value = read_document(data)
+        if kind == "text":
+            yield from (("text", found) for found in tokens.in_text(value))
+        elif kind != "binary":
+            yield from tokens.in_value(value)
+
+    def program_search(
+        self, machine: str, bundle_id: str, text: str, offset: int, limit: int, session_id: str | None
+    ) -> Row:
+        ledger = self.ledger(machine, bundle_id, session_id)
+        session = ledger.session
+        source = ledger.app.get("program_path")
+        rows = [row for row in session.artifacts(machine) if source and row["source"] == source]
+        if not rows:
+            raise PhoneError(
+                "not_saved", "The app's program is not saved in the session.", hint="app_collect saves it if it can."
+            )
+        encrypted, found, more = program.search(session.locate(rows[-1]), text, offset, limit)
+        kept = fit(found, _REPLY)
+        reply = {"machine": machine, "bundle_id": bundle_id, "session": session.id, "texts": kept}
+        if more or len(kept) < len(found):
+            reply["next_offset"] = offset + len(kept)
+        if encrypted:
+            reply["encrypted"] = "The program is encrypted. Its own text cannot be read, so no result means nothing."
+        return reply
 
     # MARK: Databases
 
@@ -411,7 +563,9 @@ class Audits:
         }
 
     @staticmethod
-    def _look_into(session: Session, newest: dict[str, Row], row: Row, sql: str | None, limit: int) -> Row:
+    @contextmanager
+    def _opened(session: Session, newest: dict[str, Row], row: Row) -> Iterator[tuple[Any, bool]]:
+        """A connection to a copy of a saved database, and whether its WAL file is part of it."""
         path = session.locate(row)
         if not _is_sqlite(path):
             raise PhoneError("not_a_database", "This file is not a readable SQLite database. It may be encrypted.")
@@ -422,12 +576,17 @@ class Audits:
         wal = session.locate(wal_row) if wal_row and _number(wal_row) > _number(row) else None
         workspace = session.kind_folder(row["machine"], "audits") / f".work-{secrets.token_hex(6)}"
         with database.opened(path, wal, workspace) as connection:
+            yield connection, wal is not None
+
+    @classmethod
+    def _look_into(cls, session: Session, newest: dict[str, Row], row: Row, sql: str | None, limit: int) -> Row:
+        with cls._opened(session, newest, row) as (connection, has_wal):
             if sql is not None:
                 found = database.query(connection, sql, limit)
             else:
                 found = database.overview(connection)
                 found["token_columns"] = list(database.token_columns(connection, found["tables"]))
-        return found | {"includes_wal": wal is not None}
+        return found | {"includes_wal": has_wal}
 
     # MARK: Findings and coverage
 
@@ -445,7 +604,7 @@ class Audits:
         texts: dict[str, str | None],
         session_id: str | None,
     ) -> Row:
-        ledger = self._ledger(machine, bundle_id, session_id)
+        ledger = self.ledger(machine, bundle_id, session_id)
         given: Row = {name: value for name, value in texts.items() if value is not None}
         if set(given) - set(TEXT_FIELDS):
             raise PhoneError("internal", "Unknown field of a finding.")
@@ -534,7 +693,7 @@ class Audits:
     def coverage_set(
         self, machine: str, bundle_id: str, control: str, status: str, note: str | None, session_id: str | None
     ) -> Row:
-        ledger = self._ledger(machine, bundle_id, session_id)
+        ledger = self.ledger(machine, bundle_id, session_id)
         if control not in CONTROLS or status not in COVERAGE:
             raise _bad("Unknown MASVS control or status.")
         if status in ("no_issue_found", "not_applicable") and not (note and note.strip()):
@@ -546,7 +705,7 @@ class Audits:
         return {"session": ledger.session.id, "control": redact(row)}
 
     def audit_status(self, machine: str, bundle_id: str, finding_id: str | None, session_id: str | None) -> Row:
-        ledger = self._ledger(machine, bundle_id, session_id)
+        ledger = self.ledger(machine, bundle_id, session_id)
         head = {"machine": machine, "bundle_id": bundle_id, "session": ledger.session.id}
         if finding_id:
             finding = ledger.findings.get(finding_id)
@@ -562,6 +721,8 @@ class Audits:
             "audits": len(ledger.audits),
             "last_audit": ledger.audits[-1].get("time") if ledger.audits else None,
             "last_traffic_audit": ledger.traffic[-1].get("time") if ledger.traffic else None,
+            "last_server_check": ledger.servers[-1].get("time") if ledger.servers else None,
+            "last_library_check": ledger.weaknesses[-1].get("time") if ledger.weaknesses else None,
             "blocked_hosts": redact(ledger.traffic[-1].get("blocked", [])[:50]) if ledger.traffic else [],
             "findings": kept,
             "findings_total": len(findings),
@@ -619,13 +780,13 @@ class Audits:
         earlier_session: str | None,
         session_id: str | None,
     ) -> Row:
-        ledger = self._ledger(machine, bundle_id, session_id)
+        ledger = self.ledger(machine, bundle_id, session_id)
         session = ledger.session
         comparison = None
         if earlier_session:
             if earlier_session == session.id:
                 raise _bad("The earlier session is the same as this one.")
-            earlier = self._ledger(machine, bundle_id, earlier_session)
+            earlier = self.ledger(machine, bundle_id, earlier_session)
             rows = compare(earlier, ledger)
             if confirmed_only:
                 sure = {n for n, f in ledger.findings.items() if f["status"] in ("confirmed", "fixed")}
@@ -659,6 +820,8 @@ class Audits:
             app=redact(app),
             audit=redact(ledger.audits[-1]) if ledger.audits else None,
             traffic=redact(ledger.traffic[-1]) if ledger.traffic else None,
+            servers=redact(ledger.servers[-1]) if ledger.servers else None,
+            weaknesses=redact(ledger.weaknesses[-1]) if ledger.weaknesses else None,
             findings=redact(list(ledger.findings.values())),
             leads=redact(ledger.unrecorded()),
             controls=redact(ledger.controls()),
@@ -705,11 +868,13 @@ def _is_sqlite(path: Path) -> bool:
 
 def _files_of(app: Row, newest: dict[str, Row]) -> Iterator[tuple[str, str, bool]]:
     """The saved files of an app, with a name that stays the same when the app is installed again."""
-    for key, in_app in (("bundle_path", True), ("data_path", False)):
-        root = app.get(key)
+    shared = [row for row in app.get("shared_folders") or [] if isinstance(row, dict)]
+    bundle, data = app.get("bundle_path"), app.get("data_path")
+    roots = [(bundle, posixpath.basename(str(bundle)), True), (data, "Data", False)]
+    roots += [(row.get("path"), f"Shared {row.get('group')}", False) for row in shared]
+    for root, name, in_app in roots:
         if not isinstance(root, str) or not root:
             continue
-        name = posixpath.basename(root) if in_app else "Data"
         for source in sorted(newest):
             if source.startswith(root + "/") and not source.endswith("-wal"):
                 yield source, name + source[len(root) :], in_app
