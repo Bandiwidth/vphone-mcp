@@ -327,7 +327,7 @@ def build_server(
 
         Also from folders it shares with other apps. At most 150 files and 200 MB, and 200 MB for the program. Contents
         are not shown. If the user allows keychain-list, it also counts the app's keychain items by lock class. Can take
-        minutes. Beta on a Mac, where it has not been tried on a real phone.
+        minutes. Tested on Windows with a fake phone. Beta on a Mac: not tried on a real one.
         """
         return _dump(await _run(audits.app_collect, machine, bundle_id))
 
@@ -337,7 +337,7 @@ def build_server(
 
         Covers settings, entitlements, the signing profile, privacy manifests, secrets, tokens, cookies, cloud services,
         databases, libraries, and the names and text in the app's program. It says when the program is encrypted. The
-        results are leads that someone must check. The same on every computer.
+        results are leads that someone must check. Tested on Windows with made-up files. Beta on a Mac.
         """
         return _dump(await _run(audits.app_audit, machine, bundle_id, session))
 
@@ -352,7 +352,7 @@ def build_server(
     ) -> str:
         """Find text in an app's program after app_collect saved it. Likely secrets are hidden and cannot be searched.
 
-        Works on the saved file, the same on every computer.
+        Works on the saved file. Tested on Windows with made-up programs. Beta on a Mac.
         """
         return _dump(await _run(audits.program_search, machine, bundle_id, text, offset, limit, session))
 
@@ -412,7 +412,8 @@ def build_server(
     ) -> str:
         """The recorded traffic of a phone, of all its apps together, and a search in it. Sends nothing.
 
-        Secrets are hidden before the search, so text in them is never found.
+        Secrets are hidden before the search, so text in them is never found. Tested on Windows with made-up traffic.
+        Beta on a Mac.
         """
         rows = (machine, view, host, text, file, offset, limit, session, look_in, method, status)
         return _dump(await _run(traffic.traffic_list, *rows))
@@ -447,7 +448,8 @@ def build_server(
 
         Also looks for device IDs and locations, compares them with the privacy file app_audit read, and looks for
         tokens from the files app_collect saved. So call those two first. Writes an OpenAPI description of each host,
-        without values. Sends nothing. The leads go into the app's audit and report, next to those of app_audit.
+        without values. Sends nothing. The leads go into the app's audit and report, next to those of app_audit. Tested
+        on Windows with made-up traffic. Beta on a Mac.
         """
         return _dump(await _run(traffic.traffic_audit, machine, bundle_id, hosts, file, session))
 
@@ -461,7 +463,8 @@ def build_server(
         """Save recorded traffic as a HAR file for other programs. Only when the user asks for exactly that.
 
         WARNING: the file holds passwords, tokens and personal data, nothing is hidden. It stays in the session folder,
-        and its content is not shown here. Off unless the user allows traffic-export.
+        and its content is not shown here. Off unless the user allows traffic-export. Tested on Windows with made-up
+        traffic. Beta on a Mac.
         """
         return _dump(await _run(traffic.traffic_export, machine, hosts, file, session))
 
@@ -480,7 +483,7 @@ def build_server(
         """Ask an app's servers for their TLS versions, universal links file and published sign-in settings.
 
         Makes a few connections to each host from this computer, not from the phone, without signing in. Off unless the
-        user names the hosts in the settings. The same on every computer; on a Mac it is beta and untested.
+        user names the hosts in the settings. Tested on Windows with test servers only. Beta on a Mac.
         """
         return _dump(await _run(online.server_check, machine, bundle_id, hosts, session))
 
@@ -489,7 +492,7 @@ def build_server(
         """Look up known weaknesses of the libraries app_audit found, in the public OSV list.
 
         Sends the names and versions of npm packages to api.osv.dev. CocoaPods are not covered there, and are listed as
-        not checked. Off unless the user allows it. The same on every computer; on a Mac it is beta and untested.
+        not checked. Off unless the user allows it. Tested on Windows with made-up answers only. Beta on a Mac.
         """
         return _dump(await _run(online.library_check, machine, bundle_id, session))
 
