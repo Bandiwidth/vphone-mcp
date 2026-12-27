@@ -12,7 +12,7 @@ from collections.abc import Iterator
 from typing import Any
 from urllib.parse import parse_qsl, unquote, urlsplit
 
-from ..appaudit.checks import _JWT, _PERSONAL, _SECRETS, check_token, leaves, quote, read_token
+from ..appaudit.checks import _JWT, _PERSONAL, _SECRETS, SESSION_COOKIE, check_token, leaves, quote, read_token
 from ..redact import MARK, is_sensitive_key
 from . import graphql, schema
 from .clean import cookie_name, is_secret_name
@@ -22,7 +22,6 @@ Hit = tuple[str, str, str, str]
 
 _MAX_TOKENS = 20
 _NO_SECRET = re.compile(r"page|cursor|csrf|xsrf|next|continu|token_?type|expires", re.IGNORECASE)
-_SESSION_COOKIE = re.compile(r"sess|auth|token|jwt|login|remember|\bsid\b|user", re.IGNORECASE)
 _TRACE = re.compile(
     r"Traceback \(most recent call last\)|\bat [\w.$<>]{3,200}\([\w.]{1,100}\.(?:java|kt|scala):\d+\)"
     r"|\bat [^\n]{1,200}\.(?:js|ts):\d+:\d+\)?|\bin [^\n]{1,200}\.(?:cs|vb):line \d+|\.php(?:\(\d+\)|:\d+| on line \d+)"
@@ -147,7 +146,7 @@ def _sign_in(exchange: Exchange) -> Iterator[tuple[str, str, str]]:
         name, _, rest = value.partition(";")
         flags = {part.partition("=")[0].strip().lower() for part in rest.split(";")}
         shown = quote(cookie_name(name))
-        if not _SESSION_COOKIE.search(shown):
+        if not SESSION_COOKIE.search(shown):
             continue
         if "secure" not in flags:
             yield "COOKIE-NO-SECURE", "answer, header Set-Cookie", shown

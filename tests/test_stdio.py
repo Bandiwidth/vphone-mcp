@@ -19,6 +19,7 @@ from vphone_mcp.machines import Config
 READ_TOOLS = {
     "vphone_app_audit",
     "vphone_app_collect",
+    "vphone_program_search",
     "vphone_app_foreground",
     "vphone_app_info",
     "vphone_apps_list",
@@ -179,7 +180,7 @@ def test_an_app_can_be_audited_and_reported(tmp_path: Path):
     async def check(session: ClientSession) -> None:
         for machine in ("demo-phone", "demo-windows-phone"):
             call = functools.partial(call_on, session, machine, bundle_id="com.example.demonotes")
-            assert (await call("app_collect"))["saved_files"] == 10
+            assert (await call("app_collect"))["saved_files"] == 14
             await call_on(session, machine, "logs_capture", seconds=0.1)
             leads = (await call("app_audit"))["leads"]
             lead = next(row["id"] for row in leads if "database" in row["title"])

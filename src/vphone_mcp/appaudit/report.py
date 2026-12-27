@@ -32,13 +32,14 @@ _STATE = {
 }
 _NOT_DESCRIBED = "Not described."
 _SCOPE = (
-    "The automatic checks read files, settings and log lines. They do not run the app, and they do not look at the "
-    "app's program code or its network traffic. A check without a result does not prove that the app is safe."
+    "The automatic checks read files, settings, log lines and the text in the app's program. They do not run the app, "
+    "and they do not look at the program's code or its network traffic. A check without a result does not prove that "
+    "the app is safe."
 )
 _SCOPE_WITH_TRAFFIC = (
-    "The automatic checks read files, settings, log lines and recorded network traffic. They do not look at the app's "
-    "program code. Requests were only recorded, never changed or repeated. A check without a result does not prove "
-    "that the app is safe."
+    "The automatic checks read files, settings, log lines, the text in the app's program and recorded network traffic. "
+    "They do not look at the program's code. Requests were only recorded, never changed or repeated. A check without a "
+    "result does not prove that the app is safe."
 )
 _MAX_ENDPOINTS = 200
 
@@ -202,6 +203,7 @@ def _blocks(report: dict[str, Any]) -> list[tuple[str, Any]]:
             for row in report["leads"]
         ]
         out.append(("table", (["Severity", "Result", "File or request", "ID"], rows)))
+    out += _program_blocks(audit)
     out += _traffic_blocks(report["traffic"])
     out += _coverage_blocks(report)
     libraries = [row for row in audit.get("libraries", []) if isinstance(row, dict)]
@@ -211,6 +213,51 @@ def _blocks(report: dict[str, Any]) -> list[tuple[str, Any]]:
         rows = [[("code", row.get(name)) for name in ("name", "version", "kind")] for row in libraries]
         out.append(("table", (["Name", "Version", "Kind"], rows)))
     return out
+
+
+def _program_blocks(audit: dict[str, Any]) -> list[tuple[str, Any]]:
+    program = audit.get("program") if isinstance(audit.get("program"), dict) else {}
+    profile = audit.get("profile") if isinstance(audit.get("profile"), dict) else {}
+    keychain = [row for row in audit.get("keychain") or [] if isinstance(row, dict)]
+    out: list[tuple[str, Any]] = []
+    if program:
+        out += [("h2", "The app's program"), ("table", (["", ""], _facts(_program_rows(program), "code")))]
+        if program.get("state") == "encrypted":
+            out.append(
+                (
+                    "fixed",
+                    "The program is encrypted, as in apps from the App Store. Its text could not be read, so nothing "
+                    "is known about it.",
+                )
+            )
+        else:
+            out.append(("fixed", "This comes from names and text in the program. It does not show what the app does."))
+    if profile:
+        rows = [(name, profile.get(key)) for name, key in _PROFILE_ROWS]
+        out += [("h3", "Signing profile"), ("table", (["", ""], _facts(rows, "code")))]
+    if keychain:
+        rows = [[("code", row.get(name)) for name in ("group", "class", "lock", "items")] for row in keychain]
+        out += [("h3", "Keychain items"), ("table", (["Group", "Class", "Readable", "Items"], rows))]
+    return out
+
+
+_PROFILE_ROWS = (("Kind", "kind"), ("Name", "name"), ("Team", "team"), ("Expires", "expires"), ("Devices", "devices"))
+
+
+def _program_rows(program: dict[str, Any]) -> list[tuple[str, Any]]:
+    def listed(name: str) -> str:
+        values = program.get(name)
+        return ", ".join(map(str, values[:20])) if isinstance(values, list) else ""
+
+    return [
+        ("State", program.get("state")),
+        ("Architecture", program.get("architecture")),
+        ("Oldest iOS", program.get("minimum_ios")),
+        ("Built with SDK", program.get("sdk")),
+        ("Names that fit a jailbreak check", listed("jailbreak_marks") or "None seen"),
+        ("Names of analysis tools", listed("analysis_tool_marks") or "None seen"),
+        ("Names of protection products", listed("protection_marks") or "None seen"),
+    ]
 
 
 def _traffic_blocks(traffic: dict[str, Any]) -> list[tuple[str, Any]]:

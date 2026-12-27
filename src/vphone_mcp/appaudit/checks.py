@@ -58,6 +58,17 @@ _CLOUD = (
     ),
 )
 _WEAK_CIPHER = re.compile(r"AES/ECB|\bmode\.ECB\b|\bDES-(?:CBC|ECB)\b|\bDESede\b|\bTripleDES\b|\bRC4\b", re.IGNORECASE)
+_OLD_HASH = re.compile(r"\bcreateHash\(\s{0,4}[\"'](?:md5|sha1)[\"']|\bCryptoJS\.(?:MD5|SHA1)\b", re.IGNORECASE)
+# Servers for development, and addresses inside a private network.
+_TEST_SERVER = re.compile(
+    r"\b(?:https?|wss?)://(?:localhost|127\.0\.0\.1|10(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}"
+    r"|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}|[a-z0-9-]{1,63}\.ngrok(?:-free)?\.(?:io|app|dev)"
+    r"|(?:[a-z0-9-]{1,63}[.-]){0,4}(?:staging|stage|dev|test|qa|uat|preprod|internal)(?:[.-][a-z0-9-]{1,63}){1,5})"
+    r"(?![a-z0-9.-])(?::\d{1,5})?",
+    re.IGNORECASE,
+)
+SESSION_COOKIE = re.compile(r"sess|auth|token|jwt|login|remember|\bsid\b|user", re.IGNORECASE)
+_IN_SCRIPTS = (("CRYPTO-WEAK-CIPHER", _WEAK_CIPHER), ("CRYPTO-OLD-HASH", _OLD_HASH))
 _BEARER = re.compile(r"\bbearer\s{1,4}[A-Za-z0-9._+/=-]{8,}", re.IGNORECASE)
 _ASSIGNED = re.compile(
     r"\b(?:password|passwd|pwd|secret|api[_-]?key|access[_-]?token|refresh[_-]?token)\b[\"']?\s{0,4}[:=]\s{0,4}\S{4,}",
@@ -265,6 +276,8 @@ def _value_hits(text: str, place: str, in_app: bool, now: float) -> Iterator[Hit
         for rule, pattern in _CLOUD:
             for match in pattern.finditer(text):
                 yield rule, place, quote(match[0])
+    for match in _TEST_SERVER.finditer(text):
+        yield "APP-TEST-SERVER", place, quote(match[0])
 
 
 def check_values(value: Any, *, in_app: bool, now: float | None = None) -> Iterator[Hit]:
@@ -298,13 +311,31 @@ def check_text(text: str, *, in_app: bool, script: bool = False, now: float | No
     for rule, pattern in _SECRETS:
         for _, place in _matches(pattern, text):
             yield (rule if in_app else "STORAGE-SECRET-IN-FILE"), place, MARK
+    for found, place in _matches(_TEST_SERVER, text):
+        yield "APP-TEST-SERVER", place, quote(found)
     if not in_app:
         for _, place in _matches(_ASSIGNED, text):
             yield "STORAGE-SECRET-IN-FILE", place, MARK
         return
-    for rule, pattern in (*_CLOUD, *((("CRYPTO-WEAK-CIPHER", _WEAK_CIPHER),) if script else ())):
+    for rule, pattern in (*_CLOUD, *(_IN_SCRIPTS if script else ())):
         for found, place in _matches(pattern, text):
             yield rule, place, quote(found)
+
+
+def program_hits(text: str) -> Iterator[tuple[str, int, str]]:
+    """The same for text out of a program, with the position in the text instead of a line."""
+    for match in _JWT.finditer(text):
+        parts = read_token(match[0])
+        role = str(parts[1].get("role")) if parts else ""
+        if parts and role != "anon":
+            rule = "SECRET-SUPABASE-SERVICE" if role == "service_role" else "SECRET-IN-APP"
+            yield rule, match.start(), MARK
+    for rule, pattern in _SECRETS:
+        for match in pattern.finditer(text):
+            yield rule, match.start(), MARK
+    for rule, pattern in (*_CLOUD, ("APP-TEST-SERVER", _TEST_SERVER)):
+        for match in pattern.finditer(text):
+            yield rule, match.start(), quote(match[0])
 
 
 def check_log_line(line: str, place: str) -> Iterator[Hit]:

@@ -130,7 +130,7 @@ def _dump(value: Any) -> str:
 
 
 def build_server(tools: Tools, control: Control, lifecycle: Lifecycle, captures: Captures) -> FastMCP:
-    audits = Audits(tools)
+    audits = Audits(tools, control.audit)
     traffic = Traffic(audits, captures, control.inbox)
     server = FastMCP("vphone", instructions=INSTRUCTIONS, log_level="WARNING")
 
@@ -312,9 +312,11 @@ def build_server(tools: Tools, control: Control, lifecycle: Lifecycle, captures:
 
     @tool("Save app files for an audit")
     async def vphone_app_collect(machine: Machine, bundle_id: BundleId) -> str:
-        """Save an app's settings, privacy manifests, text files and databases in the session folder.
+        """Save an app's settings, program, signing profile, cookies, text files and databases in the session folder.
 
-        At most 150 files and 200 MB. Contents are not shown. The app's program itself is not saved. Can take minutes.
+        Also from folders it shares with other apps. At most 150 files and 200 MB, and 200 MB for the program. Contents
+        are not shown. If the user allows keychain-list, it also counts the app's keychain items by lock class. Can take
+        minutes. Beta on a Mac, where it has not been tried on a real phone.
         """
         return _dump(await _run(audits.app_collect, machine, bundle_id))
 
@@ -322,10 +324,26 @@ def build_server(tools: Tools, control: Control, lifecycle: Lifecycle, captures:
     async def vphone_app_audit(machine: Machine, bundle_id: BundleId, session: SessionId = None) -> str:
         """Check the saved files and captured log lines of an app for known weaknesses. Contacts no phone.
 
-        Covers settings, entitlements, privacy manifests, secrets, tokens, cloud services, databases and libraries.
-        The results are leads that someone must check.
+        Covers settings, entitlements, the signing profile, privacy manifests, secrets, tokens, cookies, cloud services,
+        databases, libraries, and the names and text in the app's program. It says when the program is encrypted. The
+        results are leads that someone must check. The same on every computer.
         """
         return _dump(await _run(audits.app_audit, machine, bundle_id, session))
+
+    @tool("Search program text")
+    async def vphone_program_search(
+        machine: Machine,
+        bundle_id: BundleId,
+        text: Annotated[str, Field(min_length=2, max_length=200, description="Ignoring case; not a pattern")],
+        offset: Annotated[int, Field(ge=0, le=100_000, description="next_offset from the previous page")] = 0,
+        limit: Limit = 50,
+        session: SessionId = None,
+    ) -> str:
+        """Find text in an app's program after app_collect saved it. Likely secrets are hidden and cannot be searched.
+
+        Works on the saved file, the same on every computer.
+        """
+        return _dump(await _run(audits.program_search, machine, bundle_id, text, offset, limit, session))
 
     @tool("Read database")
     async def vphone_database_read(
@@ -746,7 +764,7 @@ def build_server(tools: Tools, control: Control, lifecycle: Lifecycle, captures:
         offset: Annotated[int, Field(ge=0, description="next_offset from the previous page")] = 0,
         limit: Limit = 50,
     ) -> str:
-        """The names of keychain items, such as account and service, without their values. Off unless allowed."""
+        """The names of keychain items and when they can be read, without their values. Off unless allowed."""
         return _dump(await _run(control.keychain_list, machine, item_class, offset, limit))
 
     @tool("Save keychain value", SECRET)

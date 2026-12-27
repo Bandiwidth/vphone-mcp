@@ -21,6 +21,7 @@ from .driver import PATIENCE
 from .errors import PhoneError
 from .guest_path import UPLOAD_FOLDER, check_writable_path
 from .inbox import Inbox, check_bundle_id, inspect_app
+from .keychain import lock_of
 from .machines import Machines
 from .permissions import CHANGE, CLIPBOARD, DESTROY, KEYCHAIN_LIST, KEYCHAIN_VALUE
 from .phone import Phone
@@ -462,7 +463,7 @@ class Control:
             result = phone.act("keychain.list", {"class": kind}, timeout=120)
         rows = [row for row in page_rows(result, "items") if isinstance(row, dict)]
         fields = ("class", "account", "service", "server", "accessGroup", "valueEncoding")
-        shown = fit([redact(pick(row, fields)) for row in rows[offset : offset + limit]])
+        shown = fit([redact(pick(row, fields) | {"lock": lock_of(row)}) for row in rows[offset : offset + limit]])
         end = offset + len(shown)
         return {
             "machine": machine,

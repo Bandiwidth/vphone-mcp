@@ -16,7 +16,7 @@ from vphone_mcp.appaudit import collect, database, report
 from vphone_mcp.appaudit.ledger import Ledger
 from vphone_mcp.appaudit.service import Audits
 from vphone_mcp.errors import PhoneError
-from vphone_mcp.fake.guest import DEMO_BUNDLE, DEMO_DATA, FakeGuest
+from vphone_mcp.fake.guest import DEMO_BUNDLE, DEMO_DATA, DEMO_SHARED, FakeGuest
 from vphone_mcp.machines import Machines
 from vphone_mcp.session import Session
 from vphone_mcp.tools import Tools
@@ -71,7 +71,7 @@ def later(audits: Audits, machines: Machines) -> Audits:
 
 def test_from_saved_files_to_report(audits: Audits, tools: Tools, guest: FakeGuest):
     collected = audits.app_collect("alpha", APP)
-    assert collected["saved_files"] == 10 and collected["skipped"] == [] and collected["notes"] == []
+    assert collected["saved_files"] == 14 and collected["skipped"] == [] and collected["notes"] == []
     tools.logs_capture("alpha", 1, None, None, 100, None, None, None)
     asked = len(guest.requests)
     result = audits.app_audit("alpha", APP, None)
@@ -170,8 +170,8 @@ def test_wrong_app_folders_are_left_alone(audits: Audits, guest: FakeGuest, name
     app[name] = value
     result = audits.app_collect("alpha", APP)
     assert result["app"][name] is None and name in result["notes"][0]
-    root = DEMO_BUNDLE if name == "data_path" else DEMO_DATA
-    assert all(row["path"].startswith(root) for row in result["files"]) and result["files"]
+    roots = (DEMO_SHARED, DEMO_BUNDLE if name == "data_path" else DEMO_DATA)
+    assert all(row["path"].startswith(roots) for row in result["files"]) and result["files"]
 
 
 def test_limits_keep_the_important_files(audits: Audits, guest: FakeGuest, monkeypatch: pytest.MonkeyPatch):
