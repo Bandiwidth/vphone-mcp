@@ -59,8 +59,22 @@ async def _fixture(call, bundle_id: str) -> None:
     if typed.get("outcome") != "verified":
         raise RuntimeError(f"Text readback was not verified: {typed.get('reason') or typed['outcome']}")
     save_run = await checkpoint("Note editor", "Save note", "Saved note")
-    await call("app_terminate", bundle_id=bundle_id, look=False)
+    previous = await call("app_foreground")
+    previous_pid = previous.get("pid")
+    if previous.get("verified") is not True or previous.get("bundle_id") != bundle_id or not previous_pid:
+        raise RuntimeError("The fixture process could not be verified before termination.")
+    stopped = await call("app_terminate", bundle_id=bundle_id, look=False)
+    if stopped.get("already_stopped") is True or previous_pid not in (stopped.get("pids") or []):
+        raise RuntimeError("The guest did not confirm termination of the fixture process.")
     await call("app_launch", bundle_id=bundle_id, look=False)
+    reopened = await call("app_foreground")
+    if (
+        reopened.get("verified") is not True
+        or reopened.get("bundle_id") != bundle_id
+        or not reopened.get("pid")
+        or reopened["pid"] == previous_pid
+    ):
+        raise RuntimeError("The guest did not verify a new fixture process after relaunch.")
     after = await call("app_observe", bundle_id=bundle_id)
     observed = {
         row[key].strip().casefold()
