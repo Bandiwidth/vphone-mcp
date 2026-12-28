@@ -271,6 +271,15 @@ def test_deep_and_damaged_files():
     assert not list(checks.check_privacy({"NSPrivacyAccessedAPITypes": "x"}))
 
 
+def test_json_depth_limit_ignores_brackets_in_escaped_strings():
+    value = {"message": '[{"a": "\\\\"}]' * 150}
+    assert read_document(json.dumps(value).encode()) == ("json", value)
+    boundary = b"[" * 128 + b"null" + b"]" * 128
+    assert read_document(boundary)[0] == "json"
+    over_limit = b"[" + boundary + b"]"
+    assert read_document(over_limit) == ("text", over_limit.decode())
+
+
 # MARK: Databases
 
 

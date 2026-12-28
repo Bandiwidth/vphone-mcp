@@ -1,0 +1,2 @@
+# The bundled method catalogs are verified against upstream byte digests.
+src/vphone_mcp/data/methods-*.tsv text eol=lf

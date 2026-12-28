@@ -1,4 +1,3 @@
-# Kept for later. It does not run while the project has no git remote.
 name: tests
 on:
   pull_request:

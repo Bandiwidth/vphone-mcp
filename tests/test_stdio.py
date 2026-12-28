@@ -20,6 +20,7 @@ from vphone_mcp import support
 from vphone_mcp.locks import locked
 from vphone_mcp.machines import Config
 from vphone_mcp.server import INSTRUCTIONS
+from vphone_mcp.system import System
 
 READ_TOOLS = {
     "vphone_journey_status",
@@ -452,10 +453,13 @@ def test_real_server_starts_without_a_phone(tmp_path: Path):
         assert status["read_only"] is False
         assert status["programs"]["vphone_cli"] is None
         assert status["programs"]["vphone_windows"] == str(tmp_path / "no-such-app")
-        for machine in ("mine", "windows"):
+        host_error = "elevated" if System().elevated() else "tool_not_found"
+        for machine, platform in (("mine", "darwin"), ("windows", "win32")):
             result = await session.call_tool("vphone_machine_start", {"machine": machine})
             text = result.content[0].text
-            assert result.isError and ("tool_not_found" in text or "unsupported_platform" in text)
+            expected = host_error if sys.platform == platform else "unsupported_platform"
+            assert result.isError
+            assert json.loads(text[text.index("{") :])["error"]["code"] == expected
         for tool, code in ("vphone_screen_unlock", "sent"), ("vphone_keychain_list", "disabled"):
             result = await session.call_tool(tool, {"machine": "mine"})
             assert result.isError and ("disabled" in result.content[0].text) == (code == "disabled")

@@ -4,8 +4,31 @@ from __future__ import annotations
 
 import json
 import plistlib
+import re
 from typing import Any
 from xml.parsers.expat import ExpatError
+
+_MAX_JSON_DEPTH = 128
+_JSON_STRUCTURE = re.compile(r'\\[\s\S]|["{}\[\]]')
+
+
+def _json_depth_ok(text: str) -> bool:
+    """Limit nested containers before the platform's JSON decoder allocates them."""
+    depth = 0
+    quoted = False
+    for match in _JSON_STRUCTURE.finditer(text):
+        symbol = match[0]
+        if symbol == '"':
+            quoted = not quoted
+        elif not quoted and symbol in ("[", "{"):
+            depth += 1
+            if depth > _MAX_JSON_DEPTH:
+                return False
+        elif not quoted and symbol in ("]", "}"):
+            if depth == 0:
+                return False
+            depth -= 1
+    return True
 
 
 def read_plist(data: bytes) -> Any:
@@ -36,7 +59,7 @@ def read_document(data: bytes, *, structured: bool = True) -> tuple[str, Any]:
         text = data.decode("utf-8-sig")
     except UnicodeDecodeError:
         return "binary", None
-    if structured and text.lstrip()[:1] in ("{", "["):
+    if structured and text.lstrip()[:1] in ("{", "[") and _json_depth_ok(text):
         try:
             return "json", json.loads(text)
         except (ValueError, RecursionError):
