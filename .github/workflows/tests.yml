@@ -2,6 +2,11 @@ name: tests
 on:
   pull_request:
   workflow_dispatch:
+    inputs:
+      use_macos_15:
+        description: Use the macOS 15 Apple silicon runner
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -12,7 +17,8 @@ jobs:
         include:
           - { os: ubuntu-latest, python: "3.10" }
           - { os: windows-latest, python: "3.14" }
-          - { os: macos-latest, python: "3.14" }
+          - os: ${{ inputs.use_macos_15 && 'macos-15' || 'macos-latest' }}
+            python: "3.14"
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
