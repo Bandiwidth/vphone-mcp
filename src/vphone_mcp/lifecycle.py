@@ -59,6 +59,10 @@ class Lifecycle:
         self.machines.require_allowed(machine)
         return self._windows if machine in self.machines.windows else self.mac
 
+    def check_backend(self, machine: str) -> None:
+        """Check the host prerequisites without launching a program."""
+        self._backend(machine).require_ready()
+
     # MARK: Running programs
 
     def _view(self, job: Job) -> dict[str, Any]:

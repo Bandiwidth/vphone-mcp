@@ -35,6 +35,8 @@ TRIED_ON_WINDOWS = frozenset(
 # What the same phone could not do, or what stayed open.
 KNOWN_GAPS = {
     "logs_capture": "Windows: ran on a real phone, but no log line arrived.",
+    "screen_swipe": "Windows: a real guest acknowledged the swipe. Scrolling remains unverified.",
+    "screen_tap": "Windows: a real guest acknowledged the tap. Navigation remains unverified.",
     "screen_text": "Windows: ocr reads real screenshots. The phone tried so far gives no positions for tree.",
     "ui_swipe": "Windows: the phone tried so far refuses positions in points. Use screen_swipe there.",
     "ui_tap": "Windows: the phone tried so far gives no positions, so this refuses. Use screen_tap there.",
@@ -59,6 +61,7 @@ NO_PHONE = frozenset(
         "app_audit",
         "audit_status",
         "audits_list",
+        "capabilities",
         "coverage_set",
         "database_read",
         "finding_record",
@@ -68,9 +71,11 @@ NO_PHONE = frozenset(
         "journey_status",
         "report_write",
         "traffic_audit",
+        "traffic_export",
         "traffic_import",
         "traffic_list",
         "traffic_read",
+        "traffic_websockets",
     }
 )
 

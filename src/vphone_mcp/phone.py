@@ -21,6 +21,7 @@ READ_ONLY_METHODS = frozenset(
         "apps.info",
         "apps.list",
         "device.info",
+        "device.network",
         "device.screen",
         "display.auto_lock",
         "display.orientation",

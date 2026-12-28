@@ -34,6 +34,7 @@ READ_TOOLS = {
     "vphone_apps_list",
     "vphone_audit_status",
     "vphone_audits_list",
+    "vphone_capabilities",
     "vphone_capture_status",
     "vphone_crashes_list",
     "vphone_database_read",
@@ -45,6 +46,7 @@ READ_TOOLS = {
     "vphone_machine_status",
     "vphone_machines_list",
     "vphone_method_search",
+    "vphone_network_info",
     "vphone_screen_element",
     "vphone_screen_text",
     "vphone_screenshot",
@@ -53,6 +55,7 @@ READ_TOOLS = {
     "vphone_task_status",
     "vphone_traffic_list",
     "vphone_traffic_read",
+    "vphone_traffic_websockets",
     "vphone_ui_wait",
 }
 # These write to the session folder on this computer and are always on.
@@ -147,6 +150,40 @@ def test_demo_server(tmp_path: Path):
 
         failed, content = await call("vphone_machine_status", machine="demo-phone")
         assert not failed and json.loads(content[0].text)["connection"] == "fake guest"
+
+        failed, content = await call("vphone_capabilities", machine="demo-windows-phone")
+        assert not failed
+        report = json.loads(content[0].text)
+        assert report["catalog"] == {"source": "pinned_catalog", "requested": False}
+        assert report["capture"] == {"web": "unsupported_platform", "offline_alternative": "vphone_traffic_import"}
+        assert set(report["tools"]) == {t.name for t in listed}
+        assert report["tools"]["vphone_snapshot_create"]["support"] == "unsupported_platform"
+        assert report["tools"]["vphone_network_info"]["allowed"] is True
+        assert report["tools"]["vphone_traffic_export"]["permission"] == "traffic-export"
+        assert report["tools"]["vphone_traffic_export"]["allowed"] is False
+        assert report["tools"]["vphone_server_check"]["permission"] == "server-check"
+        assert report["tools"]["vphone_app_launch"]["permission"] == "change"
+
+        failed, content = await call("vphone_capabilities", machine="demo-old-phone", probe=True)
+        assert not failed
+        report = json.loads(content[0].text)
+        assert report["catalog"]["source"] == "live_catalog"
+        assert report["tools"]["vphone_logs_capture"]["missing_methods"] == ["logs.syslog"]
+        assert report["tools"]["vphone_screen_text"]["routes"]["guest_ocr"] == ["ui.ocr"]
+        assert report["tools"]["vphone_screen_text"]["routes"]["accessibility"] == []
+
+        failed, content = await call("vphone_capabilities", machine="demo-new-phone", probe=True)
+        assert not failed
+        report = json.loads(content[0].text)
+        assert report["catalog"]["guest_responded"] is False
+        assert report["catalog"]["source"] == "pinned_catalog"
+        assert report["tools"]["vphone_traffic_import"]["support"] == "local"
+
+        failed, content = await call("vphone_capabilities", machine="private-phone", probe=True)
+        assert failed and "machine_not_allowed" in content[0].text
+
+        failed, content = await call("vphone_network_info", machine="demo-windows-phone")
+        assert not failed and json.loads(content[0].text)["addresses"][0]["interface"] == "en0"
 
         failed, content = await call("vphone_screenshot", machine="demo-phone")
         assert not failed and [c.type for c in content] == ["text", "image"]

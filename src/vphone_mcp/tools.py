@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable
+from ipaddress import ip_address
 from pathlib import Path
 from typing import Any
 
@@ -40,6 +42,7 @@ MAX_PULL_BYTES = 512 << 20
 _POLL_SECONDS = 1.0
 
 _SELECTOR = ("text", "identifier", "role", "match")
+_INTERFACE = re.compile(r"[A-Za-z0-9_.:-]{1,32}")
 
 # Reads the text in a saved image, or returns None where this computer cannot.
 ReadImage = Callable[[Path], list[dict[str, Any]] | None]
@@ -71,6 +74,7 @@ TOOL_METHODS: dict[str, dict[str, tuple[tuple[str, ...], tuple[str, ...]]]] = {
             ),
         ),
     },
+    "network_info": {"device.network": ((), ("addresses",))},
     "screenshot (for touches)": {
         "device.info": ((), ("lock",)),
         "display.orientation": ((), ("degrees", "fold_angle")),
@@ -356,6 +360,47 @@ class Tools:
         else:
             status["device"] = redact(pick(info, TOOL_METHODS["machine_status"]["device.info"][1]))
         return status
+
+    def network_info(self, machine: str) -> dict[str, Any]:
+        """Report IP addresses that the guest currently assigns to interfaces."""
+        phone = self.machines.phone(machine)
+        addresses = phone.call("device.network").get("addresses")
+        if not isinstance(addresses, list):
+            raise PhoneError("bad_reply", "The guest did not report a list of network addresses.")
+        rows = []
+        seen = set()
+        for entry in addresses:
+            if isinstance(entry, str):
+                fields = entry.split(maxsplit=1)
+                if len(fields) != 2:
+                    continue
+                interface, address = fields
+            elif isinstance(entry, dict):
+                interface, address = entry.get("interface"), entry.get("address")
+            else:
+                continue
+            if not isinstance(interface, str) or not _INTERFACE.fullmatch(interface):
+                continue
+            if not isinstance(address, str) or len(address) > 80:
+                continue
+            _, scope_marker, scope = address.partition("%")
+            if scope_marker and not _INTERFACE.fullmatch(scope):
+                continue
+            try:
+                ip = ip_address(address)
+            except ValueError:
+                continue
+            key = (interface, str(ip))
+            if key not in seen:
+                seen.add(key)
+                rows.append({"interface": interface, "family": f"IPv{ip.version}", "address": str(ip)})
+        return {
+            "machine": machine,
+            "source": "device.network",
+            "addresses": rows[:200],
+            "total": len(rows),
+            "truncated": len(rows) > 200,
+        }
 
     def method_search(self, query: str, machine: str | None, limit: int) -> dict[str, Any]:
         words = query.casefold().split()

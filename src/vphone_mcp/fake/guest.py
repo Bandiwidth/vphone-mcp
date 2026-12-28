@@ -501,6 +501,9 @@ class FakeGuest:
             "uptime_seconds": 1234.5,
         }
 
+    def _device_network(self, _: dict[str, Any]) -> dict[str, Any]:
+        return {"addresses": ["en0 192.0.2.10", "en0 fe80::1%en0"]}
+
     def _apps_list(self, params: dict[str, Any]) -> dict[str, Any]:
         wanted = params.get("filter", "all")
         apps = []

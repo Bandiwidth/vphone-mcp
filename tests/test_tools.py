@@ -76,6 +76,38 @@ def test_machine_status_of_the_wrong_phone(tools: Tools, guest: FakeGuest):
     assert "device" not in status
 
 
+def test_network_info_filters_invalid_and_undocumented_fields(tools: Tools, guest: FakeGuest):
+    guest.overrides["device.network"] = lambda _: {
+        "addresses": [
+            {"interface": "en0", "address": "192.0.2.2", "other": "irrelevant"},
+            "en0 192.0.2.2",
+            "en0 FE80:0:0::1%en0",
+            {"interface": "en2", "address": "hostname.example"},
+            {"interface": "en3", "address": "fe80::1%bad scope"},
+            {"interface": "bad\ninterface", "address": "192.0.2.3"},
+            "not-an-interface-and-address",
+            None,
+        ],
+    }
+    assert tools.network_info("alpha") == {
+        "machine": "alpha",
+        "source": "device.network",
+        "addresses": [
+            {"interface": "en0", "address": "192.0.2.2", "family": "IPv4"},
+            {"interface": "en0", "address": "fe80::1%en0", "family": "IPv6"},
+        ],
+        "total": 2,
+        "truncated": False,
+    }
+
+
+def test_network_info_requires_an_address_list(tools: Tools, guest: FakeGuest):
+    guest.overrides["device.network"] = lambda _: {"addresses": None}
+    with pytest.raises(PhoneError) as error:
+        tools.network_info("alpha")
+    assert error.value.code == "bad_reply"
+
+
 @on_windows
 def test_windows_screenshot(tools: Tools):
     meta, image, kind = tools.screenshot("alpha", False)

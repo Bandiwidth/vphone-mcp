@@ -18,6 +18,7 @@ from mcp.types import ToolAnnotations
 from pydantic import Field
 
 from .appaudit.service import Audits
+from .capabilities import capabilities
 from .control import Control
 from .errors import PhoneError
 from .journeys import Journeys, JourneySteps, RunId, StepIndex
@@ -26,7 +27,16 @@ from .locks import locked
 from .navigation import Navigation
 from .online.service import Online
 from .online.web import Web
-from .permissions import CHANGE, DESTROY
+from .permissions import (
+    CHANGE,
+    CLIPBOARD,
+    DESTROY,
+    KEYCHAIN_LIST,
+    KEYCHAIN_VALUE,
+    LIBRARY_CHECK,
+    SERVER_CHECK,
+    TRAFFIC_EXPORT,
+)
 from .support import note
 from .tools import Tools
 from .traffic.capture import Captures
@@ -36,6 +46,7 @@ log = logging.getLogger("vphone_mcp")
 
 INSTRUCTIONS = """\
 Access to vphone and vphone-windows virtual iPhones. Start with machines_list, then machine_status.
+Use capabilities to check platform support, settings and guest method availability before choosing a tool.
 
 Tools that change the phone, delete from it or read its secrets are off until the user allows them in this
 server's settings. A disabled error means exactly that. Tell the user; do not try to reach the goal another way.
@@ -219,12 +230,17 @@ def build_server(
 
         return on_machine
 
-    def tool(title: str, annotations: ToolAnnotations = READ_ONLY) -> Callable[[Any], Any]:
+    registered_permissions: dict[str, str | None] = {}
+
+    def tool(
+        title: str, annotations: ToolAnnotations = READ_ONLY, *, permission: str | None = None
+    ) -> Callable[[Any], Any]:
         def add(function: Any) -> Any:
             text = f"{inspect.getdoc(function)}\n\n{note(function.__name__.removeprefix('vphone_'))}"
             options = {"title": title, "annotations": annotations, "structured_output": False}
-            permission = CHANGE if annotations is CHANGES else DESTROY if annotations is DESTROYS else None
-            return server.tool(description=text, **options)(serialize(function, permission))
+            change_permission = CHANGE if annotations is CHANGES else DESTROY if annotations is DESTROYS else None
+            registered_permissions[function.__name__] = permission or change_permission
+            return server.tool(description=text, **options)(serialize(function, change_permission))
 
         return add
 
@@ -252,6 +268,23 @@ def build_server(
     async def vphone_machine_status(machine: Machine) -> str:
         """Whether a phone answers, its model, iOS version and battery, and which tools it does not support."""
         return _dump(await _run(tools.machine_status, machine))
+
+    @tool("Tool capabilities")
+    async def vphone_capabilities(
+        machine: Machine,
+        probe: Annotated[bool, Field(description="Ask the guest for a fresh method inventory")] = False,
+    ) -> str:
+        """Report each installed tool's support, permission and test evidence for a configured machine.
+
+        By default this uses local configuration and the pinned method catalog. The optional probe reads only
+        the live catalog. Method availability alone cannot verify a tool's outcome.
+        """
+        return _dump(await _run(capabilities, tools, lifecycle, captures, registered_permissions, machine, probe))
+
+    @tool("Guest network interfaces")
+    async def vphone_network_info(machine: Machine) -> str:
+        """Read the guest's current interface addresses. Sends no traffic to remote hosts and changes no settings."""
+        return _dump(await _run(tools.network_info, machine))
 
     @tool("Screenshot")
     async def vphone_screenshot(
@@ -634,6 +667,21 @@ def build_server(
         """Copy a HAR file, or a recording of this server, from the inbox folder into the session. Contacts no phone."""
         return _dump(await _run(traffic.traffic_import, machine, file))
 
+    @tool("Review saved WebSocket handshakes")
+    async def vphone_traffic_websockets(
+        machine: Machine,
+        hosts: Annotated[list[HostName], Field(min_length=1, max_length=50)],
+        file: TrafficFile = None,
+        session: SessionId = None,
+        offset: Annotated[int, Field(ge=0)] = 0,
+        limit: Limit = 50,
+    ) -> str:
+        """Summarize WebSocket handshakes and frame counts in saved traffic for the named hosts.
+
+        Reads imported HARs and prior recordings. Contacts no hosts and shows no header values or message contents.
+        """
+        return _dump(await _run(traffic.traffic_websockets, machine, hosts, file, session, offset, limit))
+
     @tool("Audit traffic", NOTES)
     async def vphone_traffic_audit(
         machine: Machine,
@@ -654,7 +702,7 @@ def build_server(
         """
         return _dump(await _run(traffic.traffic_audit, machine, bundle_id, hosts, file, session))
 
-    @tool("Export traffic with secrets", SECRET)
+    @tool("Export traffic with secrets", SECRET, permission=TRAFFIC_EXPORT)
     async def vphone_traffic_export(
         machine: Machine,
         hosts: Annotated[list[HostName], Field(description="Only requests to these hosts", max_length=50)],
@@ -671,7 +719,7 @@ def build_server(
 
     # MARK: Checks that contact servers by themselves
 
-    @tool("Check servers", CONTACTS)
+    @tool("Check servers", CONTACTS, permission=SERVER_CHECK)
     async def vphone_server_check(
         machine: Machine,
         bundle_id: BundleId,
@@ -688,7 +736,7 @@ def build_server(
         """
         return _dump(await _run(online.server_check, machine, bundle_id, hosts, session))
 
-    @tool("Look up libraries", CONTACTS)
+    @tool("Look up libraries", CONTACTS, permission=LIBRARY_CHECK)
     async def vphone_library_check(machine: Machine, bundle_id: BundleId, session: SessionId = None) -> str:
         """Look up known weaknesses of the libraries app_audit found, in the public OSV list.
 
@@ -1086,12 +1134,12 @@ def build_server(
 
     # MARK: Tools that read secrets
 
-    @tool("Save clipboard", SECRET)
+    @tool("Save clipboard", SECRET, permission=CLIPBOARD)
     async def vphone_clipboard_read(machine: Machine) -> str:
         """Save the phone's clipboard text to a file for the user, without showing it. Off unless allowed."""
         return _dump(await _run(control.clipboard_read, machine))
 
-    @tool("List keychain items", SECRET)
+    @tool("List keychain items", SECRET, permission=KEYCHAIN_LIST)
     async def vphone_keychain_list(
         machine: Machine,
         item_class: ItemClass | None = None,
@@ -1101,7 +1149,7 @@ def build_server(
         """The names of keychain items and when they can be read, without their values. Off unless allowed."""
         return _dump(await _run(control.keychain_list, machine, item_class, offset, limit))
 
-    @tool("Save keychain value", SECRET)
+    @tool("Save keychain value", SECRET, permission=KEYCHAIN_VALUE)
     async def vphone_keychain_value(
         machine: Machine,
         item_class: ItemClass = "genp",

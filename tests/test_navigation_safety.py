@@ -198,6 +198,60 @@ def test_app_step_rejects_changed_pixels_in_the_same_app(setup, monkeypatch):
     assert not guest.touches
 
 
+@pytest.mark.parametrize(
+    ("scenario", "outcome"),
+    [
+        ("clock_only", "verified"),
+        ("touch_clock", "blocked"),
+        ("unchanged_ocr", "blocked"),
+        ("late_overlay", "blocked"),
+    ],
+)
+def test_app_step_rechecks_a_verified_clock_only_change(setup, monkeypatch, scenario, outcome):
+    guest, tools, control = setup
+    monkeypatch.setattr(Screens, "SETTLE", 0)
+    navigation = Navigation(tools, control)
+    machine, app = "demo", "com.example.demonotes"
+    driver = tools.machines.phone(machine).driver
+    screenshot = driver.screenshot
+    captures = 0
+
+    def render(path):
+        nonlocal captures
+        captures += 1
+        capture = screenshot(path)
+        with Image.open(path) as original:
+            width, height = original.size
+        image = Image.new("RGB", (width, height), "white")
+        if captures >= 2:
+            image.paste("black", (144, 56, 160, 72))
+        if captures >= 3 and scenario == "late_overlay":
+            image.paste("black", (150, 300, 400, 500))
+        image.save(path)
+        return capture
+
+    def recognize(path):
+        with Image.open(path) as image:
+            changed = image.getpixel((150, 64))[0] < 50
+        label = "4 : 34" if changed and scenario != "unchanged_ocr" else "4:33"
+        return [{"text": label, "x": 0.105, "y": 0.019, "width": 0.075, "height": 0.016}]
+
+    def open_editor(params):
+        guest.elements = [guest.elements[0] | {"label": "Editor"}]
+        return guest._input_touch_sequence(params)
+
+    monkeypatch.setattr(driver, "screenshot", render)
+    monkeypatch.setattr(tools, "_read_image", recognize)
+    guest.overrides["input.touch_sequence"] = open_editor
+    observed, _ = navigation.observe(machine, app)
+    x, y = (90, 38) if scenario == "touch_clock" else (100, 260)
+    result, _ = navigation.step(machine, app, observed["observation_id"], x, y, None, "Editor")
+    assert result["outcome"] == outcome
+    assert len(guest.touches) == (1 if outcome == "verified" else 0)
+    if outcome == "blocked":
+        assert result["reason"] == "screen_changed"
+
+
 @pytest.mark.parametrize("previously_observable", [True, False])
 def test_polling_for_delayed_marker_sends_one_touch(setup, monkeypatch, previously_observable):
     guest, tools, control = setup

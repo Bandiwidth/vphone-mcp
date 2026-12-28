@@ -115,6 +115,48 @@ def test_no_search_finds_a_hidden_value(save, traffic: Traffic):
     assert "[REDACTED]" in shown and "not-a-real" not in shown
 
 
+def test_websocket_summary_filters_hosts_and_hides_payload_and_headers(save, traffic: Traffic):
+    marker = "fixture-private-value"
+    selected = "wss://api.example.com/secret/" + marker
+    imported = save(
+        make_flow("GET", "https://api.example.com/ordinary"),
+        make_flow("GET", "wss://outside.example.org/hidden", status=101, websocket={"count": 3}),
+        make_flow(
+            "GET",
+            selected,
+            status=101,
+            headers={"Upgrade": "websocket", "Origin": "https://" + marker, "Authorization": marker},
+            reply_headers={"Upgrade": "websocket", "Sec-WebSocket-Protocol": marker},
+        ),
+        make_flow("GET", selected, status=None),
+        make_flow("GET", selected, status=101, websocket={"count": 1, "messages": [{"text": marker}]}),
+    )
+    args = ("alpha", ["api.example.com"], imported["file"], None)
+    page = traffic.traffic_websockets(*args, 0, 2)
+    first, second = page["handshakes"]
+    assert (page["total"], page["next_offset"]) == (3, 2)
+    assert first["outcome"] == "upgrade_recorded" and second["outcome"] == "no_response"
+    assert first["origin_present"] and first["authorization_present"] and first["subprotocol_reported"]
+    last = traffic.traffic_websockets(*args, 2, 2)
+    assert last["handshakes"][0]["outcome"] == "frames_recorded"
+    assert last["handshakes"][0]["recorded_messages"] == 1
+    assert marker not in json.dumps([page, last])
+    assert "outside.example.org" not in json.dumps(page)
+
+
+def test_websocket_summary_reads_saved_har(save, traffic: Traffic):
+    content = demo_har()
+    entry = content["log"]["entries"][0]
+    entry["request"]["url"] = "wss://api.example.com/"
+    entry["_webSocketMessages"] = [{"type": "receive", "data": "fixture-message"}]
+    save(content=content)
+    result = traffic.traffic_websockets("alpha", ["api.example.com"], None, None, 0, 10)
+    (row,) = result["handshakes"]
+    assert row["recorded_messages"] == 1
+    assert row["outcome"] == "frames_recorded"
+    assert "fixture-message" not in json.dumps(result)
+
+
 # MARK: Export
 
 

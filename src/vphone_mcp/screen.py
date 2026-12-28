@@ -8,8 +8,9 @@ from __future__ import annotations
 
 import hashlib
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Any
 
 from .errors import PhoneError
@@ -210,13 +211,28 @@ class Screens:
                 )
         return picture
 
-    def require_same(self, phone: Phone, picture: Picture, *, match_frame: bool = True) -> None:
+    def require_same(
+        self,
+        phone: Phone,
+        picture: Picture,
+        *,
+        match_frame: bool = True,
+        match_changed_frame: Callable[[Path], bool] | None = None,
+    ) -> None:
         """Check the foreground and screen geometry. Coordinate input also checks the captured frame."""
         path = self._session.new_file(phone.name, "screenshots", f"check{phone.driver.image_suffix}")
         try:
             phone.screenshot(path)
             size = size_of(path)
-            frame = hashlib.sha256(path.read_bytes()).hexdigest() if match_frame and picture.frame_digest else None
+            changed = False
+            if match_frame and picture.frame_digest is not None:
+                digest = hashlib.sha256(path.read_bytes()).hexdigest()
+                changed = digest != picture.frame_digest
+                if changed and size == picture.full and match_changed_frame is not None and match_changed_frame(path):
+                    # Recheck after OCR, which can take long enough for the app to change.
+                    path.unlink()
+                    phone.screenshot(path)
+                    changed = hashlib.sha256(path.read_bytes()).hexdigest() != digest
         finally:
             path.unlink(missing_ok=True)
         if self._turned(phone) != picture.degrees or size != picture.full:
@@ -239,7 +255,7 @@ class Screens:
                 "The foreground app changed or could not be reverified. Nothing was touched.",
                 hint=_TAKE_NEW,
             )
-        if match_frame and picture.frame_digest and frame != picture.frame_digest:
+        if changed:
             raise PhoneError("screen_changed", "The screen contents changed. Nothing was touched.", hint=_TAKE_NEW)
 
     def after(self, phone: Phone) -> tuple[dict[str, Any], Shown | None]:

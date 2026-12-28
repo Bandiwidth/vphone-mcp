@@ -7,6 +7,7 @@ import json
 import time
 import unicodedata
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from .control import Control
@@ -14,7 +15,7 @@ from .errors import PhoneError
 from .inbox import check_bundle_id
 from .permissions import CHANGE
 from .phone import Phone
-from .picture import Shown
+from .picture import Picture, ScreenClock, Shown, changed_pixels, prepare
 from .redact import redact
 from .screen import Screens, foreground_identity
 from .session import Session
@@ -32,6 +33,7 @@ class Observation:
     labels: dict[str, set[str]]
     comparable_sources: set[str]
     artifact: str
+    clock: ScreenClock | None
 
 
 class Navigation:
@@ -81,7 +83,13 @@ class Navigation:
         signature = json.dumps(landmarks or sorted(visible_text) or picture.frame_digest, ensure_ascii=False)
         state = hashlib.sha256(f"{bundle_id}:{picture.degrees}:{signature}".encode()).hexdigest()[:20]
         self._latest[machine] = Observation(
-            screen_id, bundle_id, state, visible_text, comparable_sources, meta["artifact"]["path"]
+            screen_id,
+            bundle_id,
+            state,
+            visible_text,
+            comparable_sources,
+            meta["artifact"]["path"],
+            ScreenClock.find(lines or [], picture),
         )
         return {
             "bundle_id": bundle_id,
@@ -110,7 +118,7 @@ class Navigation:
         before = self._latest.get(machine)
         if before is None or before.id != observation_id or before.bundle_id != bundle_id:
             raise PhoneError("stale_observation", "Observe this app on this phone before acting.")
-        Screens.find(phone, observation_id)
+        picture = Screens.find(phone, observation_id)
         marker = expected_text.strip().casefold() if expected_text is not None else None
         if marker == "" or marker in before.labels:
             raise PhoneError("invalid_expectation", "Give a new visible label that should appear after this action.")
@@ -128,11 +136,17 @@ class Navigation:
         self.session.record(entry, machine=machine, tool="app_step", source="navigation_step")
         started = time.monotonic()
         after, image = None, None
+
+        def match_frame(path: Path) -> bool:
+            return self._match_frame(before, picture, path, (x, y), destination)
+
         try:
             if destination is None:
-                self.control.screen_tap(machine, observation_id, x, y, "tap", 1)
+                self.control.screen_tap(machine, observation_id, x, y, "tap", 1, match_changed_frame=match_frame)
             else:
-                self.control.screen_swipe(machine, observation_id, x, y, *destination, 0.4)
+                self.control.screen_swipe(
+                    machine, observation_id, x, y, *destination, 0.4, match_changed_frame=match_frame
+                )
         except PhoneError as error:
             result["outcome"] = "unknown" if error.code == "outcome_unknown" else "blocked"
             result["reason"] = error.code
@@ -169,6 +183,42 @@ class Navigation:
         if after:
             result["observation"] = after
         return result, image
+
+    def _match_frame(
+        self,
+        observation: Observation,
+        picture: Picture,
+        fresh: Path,
+        start: tuple[float, float],
+        end: tuple[float, float] | None,
+    ) -> bool:
+        if picture.frame_digest is None or not picture.foreground or picture.foreground[1] is None:
+            return False
+        try:
+            changed = changed_pixels(Path(observation.artifact), fresh, picture.frame_digest)
+        except (OSError, ValueError, SyntaxError):
+            return False
+        if changed is None:
+            return True
+        clock = observation.clock
+        if clock is None or not clock.covers(changed):
+            return False
+
+        # Any gesture whose bounds cross the status clock still needs an exact frame.
+        other_x, other_y = end if end is not None else start
+        left, top, right, bottom = clock.bounds
+        sx, sy = picture.full[0] / picture.width, picture.full[1] / picture.height
+        if (
+            min(start[0], other_x) * sx <= right
+            and max(start[0], other_x) * sx >= left
+            and min(start[1], other_y) * sy <= bottom
+            and max(start[1], other_y) * sy >= top
+        ):
+            return False
+        shown = prepare(fresh)
+        rows = self.tools.recognize_capture({"artifact": {"path": str(fresh)}}, shown)
+        next_clock = ScreenClock.find(rows or [], picture)
+        return bool(next_clock and next_clock.covers(changed) and next_clock.follows(clock))
 
     def enter_text(
         self,

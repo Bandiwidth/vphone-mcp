@@ -355,6 +355,44 @@ class Traffic:
                 row["body_is_cut"] = True
         return row
 
+    def traffic_websockets(
+        self,
+        machine: str,
+        hosts: list[str],
+        file: str | None,
+        session_id: str | None,
+        offset: int,
+        limit: int,
+    ) -> Row:
+        """Summarize handshake evidence without exposing headers, credentials or message contents."""
+        session = self._audits.session(machine, session_id)
+        wanted = _check_hosts(hosts)
+        sources = self._sources(session, machine, file)
+        page: list[Row] = []
+        total = 0
+        incomplete = False
+        for item in self._items(session, sources):
+            if isinstance(item, Notice):
+                incomplete |= item.kind in {"damaged", "full"} and (not item.host or matches(item.host, wanted))
+                continue
+            if not matches(item.host, wanted):
+                continue
+            row = _websocket_summary(item)
+            if row is not None:
+                if offset <= total < offset + limit:
+                    page.append(row)
+                total += 1
+        reply = {
+            "machine": machine,
+            "session": session.id,
+            "handshakes": page,
+            "total": total,
+            "capture_incomplete": incomplete or any(source.row is None for source in sources),
+        }
+        if offset + len(page) < total:
+            reply["next_offset"] = offset + len(page)
+        return reply
+
     # MARK: Audit
 
     def traffic_audit(
@@ -562,6 +600,42 @@ class Traffic:
         if len(ordered) > _MAX_DOCUMENTS:
             not_checked.append(f"OpenAPI files for {len(ordered) - _MAX_DOCUMENTS} hosts with fewer requests")
         return files
+
+
+def _websocket_summary(exchange: Exchange) -> Row | None:
+    request, response = exchange.request, exchange.response
+    upgrade = request.value("upgrade").strip().lower() == "websocket"
+    connect = exchange.method == "CONNECT" and request.value(":protocol").strip().lower() == "websocket"
+    if not (upgrade or connect or exchange.websocket is not None or exchange.url.scheme in {"ws", "wss"}):
+        return None
+    messages = exchange.websocket.get("count") if exchange.websocket else None
+    if type(messages) is not int or messages < 0:
+        messages = None
+    status = exchange.status
+    if messages:
+        outcome = "frames_recorded"
+    elif status is None:
+        outcome = "no_response"
+    elif upgrade and status == 101 and response.value("upgrade").strip().lower() == "websocket":
+        outcome = "upgrade_recorded"
+    elif connect and 200 <= status < 300:
+        outcome = "connect_accepted"
+    elif status >= 400:
+        outcome = "http_error"
+    else:
+        outcome = "handshake_unverified"
+    return {
+        "request": exchange.reference,
+        "host": exchange.host,
+        "status": status,
+        "outcome": outcome,
+        "encrypted_url": exchange.is_encrypted,
+        "origin_present": bool(request.values("origin")),
+        "authorization_present": bool(request.values("authorization")),
+        "cookie_present": bool(request.values("cookie")),
+        "subprotocol_reported": bool(response.values("sec-websocket-protocol")),
+        "recorded_messages": messages,
+    }
 
 
 def _has_status(exchange: Exchange, wanted: str) -> bool:

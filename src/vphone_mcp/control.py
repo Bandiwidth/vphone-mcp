@@ -11,6 +11,7 @@ import posixpath
 import re
 import secrets
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -90,7 +91,15 @@ class Control:
         return meta, shown.data if shown else None, shown.kind if shown else None
 
     def screen_tap(
-        self, machine: str, screenshot_id: str, x: float, y: float, gesture: str, seconds: float
+        self,
+        machine: str,
+        screenshot_id: str,
+        x: float,
+        y: float,
+        gesture: str,
+        seconds: float,
+        *,
+        match_changed_frame: Callable[[Path], bool] | None = None,
     ) -> dict[str, Any]:
         phone = self._phone(machine, CHANGE)
         picture = self.screens.find(phone, screenshot_id, (x, y))
@@ -101,7 +110,15 @@ class Control:
         }[gesture]
         across, down = picture.panel(x, y)
         events = [{"phase": phase, "x": across, "y": down, "delay_ms": wait} for phase, wait in waits]
-        self._touch("screen_tap", phone, picture, screenshot_id, events, gesture=gesture)
+        self._touch(
+            "screen_tap",
+            phone,
+            picture,
+            screenshot_id,
+            events,
+            match_changed_frame=match_changed_frame,
+            gesture=gesture,
+        )
         return {"machine": machine, "gesture": gesture, "x": x, "y": y, "sent": True, "note": _SENT}
 
     def screen_swipe(
@@ -113,6 +130,8 @@ class Control:
         to_x: float,
         to_y: float,
         seconds: float,
+        *,
+        match_changed_frame: Callable[[Path], bool] | None = None,
     ) -> dict[str, Any]:
         phone = self._phone(machine, CHANGE)
         picture = self.screens.find(phone, screenshot_id, (from_x, from_y), (to_x, to_y))
@@ -125,14 +144,23 @@ class Control:
             across, down = picture.panel(from_x + (to_x - from_x) * share, from_y + (to_y - from_y) * share)
             events.append({"phase": "move" if i else "down", "x": across, "y": down, "delay_ms": wait})
         events.append(events[-1] | {"phase": "up", "delay_ms": 0})
-        self._touch("screen_swipe", phone, picture, screenshot_id, events)
+        self._touch("screen_swipe", phone, picture, screenshot_id, events, match_changed_frame=match_changed_frame)
         return {"machine": machine, "from": [from_x, from_y], "to": [to_x, to_y], "sent": True, "note": _SENT}
 
     def _touch(
-        self, tool: str, phone: Phone, picture: Picture, picture_id: str, events: list[dict[str, Any]], **note: Any
+        self,
+        tool: str,
+        phone: Phone,
+        picture: Picture,
+        picture_id: str,
+        events: list[dict[str, Any]],
+        *,
+        match_changed_frame: Callable[[Path], bool] | None,
+        **note: Any,
     ) -> None:
         phone.check_action("input.touch_sequence", {"events": events, "normalized": True})
-        self.screens.require_same(phone, picture)
+        self.screens.require_same(phone, picture, match_changed_frame=match_changed_frame)
+        self.screens.find(phone, picture_id)
         if phone.picture(picture_id, use=True) is None:
             raise PhoneError(
                 "stale_screenshot",

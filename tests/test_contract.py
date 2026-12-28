@@ -113,6 +113,7 @@ def test_tools_send_only_declared_params(tools, control, guest: FakeGuest):
     """Runs every tool, so a param missing from TOOL_METHODS cannot hide."""
     path = next(p for p in guest.files if p.endswith("welcome.txt"))
     tools.machine_status("alpha")
+    tools.network_info("alpha")
     tools.screen_text("alpha", "tree", 10, True, True)
     tools.screen_text("alpha", "ocr", 10, True, True)
     for touch in (
