@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import quote as percent_encode
 
-from .rules import RULES, SEVERITIES
+from .rules import MASVS_ATTRIBUTION, MASVS_LICENSE, MASVS_SOURCE, RULES, SEVERITIES
 
 _STATUS = {
     "hypothesis": "Not confirmed",
@@ -459,10 +459,9 @@ def _coverage_blocks(report: dict[str, Any]) -> list[tuple[str, Any]]:
     ]
     out: list[tuple[str, Any]] = [
         ("h2", "What was covered"),
-        (
-            "fixed",
-            "Based on OWASP MASVS 2.1.0 (CC BY-SA 4.0). Open means that nobody has said yet whether a control is met.",
-        ),
+        ("fixed", MASVS_ATTRIBUTION),
+        ("spans", [("text", "Source"), ("code", MASVS_SOURCE), ("text", "License"), ("code", MASVS_LICENSE)]),
+        ("fixed", "Open means that nobody has said yet whether a control is met."),
         ("table", (["Control", "Requirement", "State", "Automatic checks", "Notes"], rows)),
     ]
     not_checked = [str(text) for text in report["audit"].get("not_checked", [])]
@@ -526,6 +525,8 @@ def to_markdown(report: dict[str, Any]) -> str:
             out.append("#" * int(kind[1]) + " " + _md_text(value))
         elif kind == "fixed":
             out.append(value)
+        elif kind == "spans":
+            out.append(" ".join(_md_span(span) for span in value))
         elif kind == "prose":
             out += ["  \n".join(_md_text(line) for line in p.split("\n") if line.strip()) for p in _paragraphs(value)]
         elif kind == "steps":
@@ -570,6 +571,8 @@ def to_html(report: dict[str, Any]) -> str:
             out.append(f"<{kind}>{html.escape(one_line(value), quote=True)}</{kind}>")
         elif kind == "fixed":
             out.append(f"<p>{_html(value)}</p>")
+        elif kind == "spans":
+            out.append("<p>" + " ".join(_html_span(span) for span in value) + "</p>")
         elif kind == "prose":
             out += [f"<p>{_html(part).replace(chr(10), '<br>')}</p>" for part in _paragraphs(value)]
         elif kind in ("steps", "list"):

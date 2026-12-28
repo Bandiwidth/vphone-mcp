@@ -6,7 +6,7 @@ VPhone MCP connects an MCP client to virtual iPhones running on macOS or Windows
 >
 > Live app navigation and macOS capture are still being validated. The current Windows backend supports saved traffic review and lacks live proxy interception.
 
-**Current release** — `0.8.0a4` alpha with 82 tools. [Quick start](#quick-start) · [Connect a virtual iPhone](#connect-a-virtual-iphone) · [Tool reference](#tool-reference) · [Platform support](#platform-support)
+**Current release** — `0.8.0a5` alpha with 82 tools. [Quick start](#quick-start) · [Connect a virtual iPhone](#connect-a-virtual-iphone) · [Tool reference](#tool-reference) · [Platform support](#platform-support)
 
 ## What you can do
 
@@ -228,4 +228,6 @@ Install with `python -m pip install -e ".[dev]"` inside your virtual environment
 
 ## License
 
-[MIT](LICENSE). Third-party notices are included with the [method catalogs](src/vphone_mcp/data/LICENSE.vphone) and [audit components](src/vphone_mcp/appaudit/LICENSE.addons). Control titles derived from [OWASP MASVS](https://mas.owasp.org/MASVS/) are licensed under CC BY-SA 4.0.
+VPhone MCP's original code is licensed under [MIT](LICENSE). The [vphone method catalogs](src/vphone_mcp/data/LICENSE.vphone) and [adapted audit code](src/vphone_mcp/appaudit/LICENSE.addons) retain their upstream MIT notices. The emulator and iOS firmware are installed separately.
+
+The adapted control descriptions from [OWASP MASVS v2.1.0](https://github.com/OWASP/masvs/releases/tag/v2.1.0), © The OWASP Foundation, are licensed under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). The [OWASP attribution notice](src/vphone_mcp/appaudit/NOTICE.MASVS) records the source and how the descriptions were adapted.

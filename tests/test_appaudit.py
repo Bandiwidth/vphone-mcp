@@ -106,6 +106,9 @@ def test_from_saved_files_to_report(audits: Audits, tools: Tools, guest: FakeGue
         assert "The app stores secrets in a database" in files[kind]
     assert "One problem was confirmed." in files["html"] and "It asks for updates" in files["markdown"]
     assert "2.1.0" in files["markdown"] and "27.0.1" in files["markdown"]
+    for output in (files["markdown"], files["html"], covered["control_attribution"]):
+        assert "The OWASP Foundation" in output
+        assert "https://creativecommons.org/licenses/by-sa/4.0/" in output
     everything = json.dumps([collected, result, database_view, finding, covered, status, files])
     index = "".join(p.read_text(encoding="utf-8") for p in tools.session.folder.glob("alpha/audits/*.jsonl"))
     for text in (everything, index):

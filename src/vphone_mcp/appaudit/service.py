@@ -25,7 +25,7 @@ from ..session import Session
 from ..tools import Tools, fit, page_rows
 from . import checks, collect, database, package, program, report, stored, tokens
 from .ledger import COVERAGE, STATUSES, TEXT_FIELDS, Ledger, compare, leads_of, missing_fields, now
-from .rules import CONTROLS, RULES, SEVERITIES
+from .rules import CONTROLS, MASVS_ATTRIBUTION, MASVS_LICENSE, MASVS_SOURCE, RULES, SEVERITIES
 
 _MAX_PLACES = 10
 _MAX_LEADS = 500
@@ -702,7 +702,11 @@ class Audits:
             ledger.append("coverage", {"control": control, "status": status, "note": note or ""})
             ledger.load()
         row = next(row for row in ledger.controls() if row["control"] == control)
-        return {"session": ledger.session.id, "control": redact(row)}
+        return {
+            "session": ledger.session.id,
+            "control": redact(row),
+            "control_attribution": f"{MASVS_ATTRIBUTION} Source {MASVS_SOURCE} License {MASVS_LICENSE}",
+        }
 
     def audit_status(self, machine: str, bundle_id: str, finding_id: str | None, session_id: str | None) -> Row:
         ledger = self.ledger(machine, bundle_id, session_id)

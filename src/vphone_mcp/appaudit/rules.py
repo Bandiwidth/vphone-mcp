@@ -6,7 +6,11 @@ from dataclasses import dataclass
 
 SEVERITIES = ("Critical", "High", "Medium", "Low", "Informational")
 
-# OWASP MASVS 2.1.0
+MASVS_ATTRIBUTION = "Control descriptions adapted from OWASP MASVS v2.1.0, © The OWASP Foundation, under CC BY-SA 4.0."
+MASVS_SOURCE = "https://github.com/OWASP/masvs/blob/v2.1.0/Document/02-Frontispiece.md"
+MASVS_LICENSE = "https://creativecommons.org/licenses/by-sa/4.0/"
+
+# The adapted control descriptions are CC BY-SA 4.0. See NOTICE.MASVS.
 CONTROLS = {
     "MASVS-STORAGE-1": "The app securely stores sensitive data.",
     "MASVS-STORAGE-2": "The app prevents leakage of sensitive data.",

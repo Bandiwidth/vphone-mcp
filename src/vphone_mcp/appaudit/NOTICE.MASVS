@@ -1,0 +1,13 @@
+OWASP Mobile Application Security Verification Standard (MASVS) v2.1.0
+Copyright © The OWASP Foundation
+Source release: https://github.com/OWASP/masvs/releases/tag/v2.1.0
+Source attribution and contributors: https://github.com/OWASP/masvs/blob/v2.1.0/Document/02-Frontispiece.md
+
+VPhone MCP selects the control IDs and adapts their descriptions into short
+labels in appaudit/rules.py. These labels also appear in audit reports.
+The original and adapted control descriptions are licensed under the
+Creative Commons Attribution-ShareAlike 4.0 International license
+(CC BY-SA 4.0): https://creativecommons.org/licenses/by-sa/4.0/
+
+See the license for the applicable terms and warranty disclaimer:
+https://creativecommons.org/licenses/by-sa/4.0/legalcode
